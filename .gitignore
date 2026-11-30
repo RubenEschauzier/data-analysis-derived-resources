@@ -5,5 +5,9 @@ output/
 
 # Raw run data and generated analysis output: kept locally, too large for the repo
 data-fedshop-v1/
+data-fedshop-full-*/
+data-solidbench-*/
 data-instance0-*/
 output-fedshop-v1/
+output-fedshop-full-*/
+output-solidbench-*/
