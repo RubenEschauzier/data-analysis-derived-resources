@@ -25,8 +25,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from analysis.correctness import to_markdown
-from analysis.headline import (HERO, Configuration, arrival_curves, baseline_times, fill_reference_rows,
-                               load_executions,
+from analysis.headline import (HERO, Configuration, arrival_curves, baseline_times, cost_ratios, cost_summary,
+                               fill_reference_rows, has_cpu, load_executions, plot_cost,
                                milestone_times, plot_arrival, plot_headline, plot_milestones, repetition_curves,
                                summarize)
 
@@ -47,6 +47,9 @@ def main() -> None:
     parser.add_argument("--hero", default=None,
                         help=f"the configuration the lead figure highlights (default: {HERO!r} if given, "
                              "else 'derived full')")
+    parser.add_argument("--timeout-ms", type=float, default=180000,
+                        help="the engine's query timeout: instances that hit it are left out of the CPU figure "
+                             "(default: %(default)s)")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--title", default=None)
     args = parser.parse_args()
@@ -94,6 +97,22 @@ def main() -> None:
     summary.to_csv(args.out_dir / "summary.csv", index=False)
     ratios.to_csv(args.out_dir / "milestone-ratios.csv", index=False)
 
+    cost_report = []
+    if all(has_cpu(c) for c in configs):
+        per_instance, per_rep = cost_ratios(configs, baseline_name, args.timeout_ms)
+        cost = cost_summary(per_instance, per_rep)
+        plot_cost(configs, cost, per_instance, args.out_dir / "cost", baseline_name, hero)
+        per_instance.to_csv(args.out_dir / "cost-per-instance.csv", index=False)
+        cost.to_csv(args.out_dir / "cost.csv", index=False)
+        cost_report = [f"## CPU time against speedup, vs {baseline_name}", "",
+                       f"Instances where no configuration timed out ({cost['instances'].iloc[0]}). Ratios are "
+                       f"configuration / {baseline_name} per instance (CPU: engine + Solid server; speedup: "
+                       f"{baseline_name}'s time / the configuration's), geometric means, with the lowest and "
+                       "highest over repetitions. Totals are CPU seconds summed over those instances.", "",
+                       to_markdown(cost.round(3)), ""]
+    else:
+        print("no per-run server CPU in the input: the CPU figure is left out")
+
     empty = sorted(set(baseline.executions.loc[baseline.executions["reference_rows"] == 0, "instance"]))
     instances = max(frame.shape[1] for frame in curves.values())
     replications = int(baseline.executions.groupby("instance").size().median())
@@ -115,7 +134,7 @@ def main() -> None:
               "delivered over log-time from 0.01x up to that time.", "", to_markdown(summary.round(3)), "",
               f"## Milestones against {baseline_name}", "",
               f"Ratio = configuration / {baseline_name} per instance (below 1 is faster).", "",
-              to_markdown(ratios.round(3)), "",
+              to_markdown(ratios.round(3)), "", *cost_report,
               f"Left out (empty reference answer): {', '.join(empty) if empty else 'none'}."]
     (args.out_dir / "summary.md").write_text("\n".join(report) + "\n")
     print("\n".join(report))

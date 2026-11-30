@@ -75,7 +75,9 @@ instances (each the median over its repetitions) and the band the lowest to high
 the per-repetition curves, i.e. run-to-run noise. `headline.pdf` is the lead figure
 (one highlighted configuration, `--hero`, with its gain over the baseline written on
 it); `arrival*.pdf` are the plainer variants and `milestones.pdf` the per-instance
-scatter. It reads FedShop's `query-executions.csv` and SolidBench's raw JSON; SolidBench
+scatter. When the input records CPU time per run (SolidBench's raw JSON: engine and Solid
+server), `cost.pdf` plots speedup against CPU time, both relative to the baseline, over the
+instances where nothing timed out (`--timeout-ms`). It reads FedShop's `query-executions.csv` and SolidBench's raw JSON; SolidBench
 has no reference answer, so there the row count most configurations agree on is used.
 
 ```bash

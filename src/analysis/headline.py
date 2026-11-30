@@ -87,7 +87,11 @@ def load_executions(path: Path) -> pd.DataFrame:
         df["delivered"] = pd.to_numeric(df["results"], errors="coerce").fillna(0).astype(int)
         df["reference_rows"] = -1
         df["arrivals"] = df["timestamps"].apply(lambda ts: sorted(float(t) for t in ts or []))
-        return df[["name", "id", "instance", "time_ms", "reference_rows", "arrivals", "delivered"]]
+        # CPU time of the Solid server and of the engine (jbr's "endpoint"), ms
+        for column, raw in (("server_cpu_ms", "serverCpuTime"), ("client_cpu_ms", "endpointCpuTime")):
+            df[column] = pd.to_numeric(df[raw], errors="coerce") if raw in df else math.nan
+        return df[["name", "id", "instance", "time_ms", "reference_rows", "arrivals", "delivered",
+                   "server_cpu_ms", "client_cpu_ms"]]
     df = pd.read_csv(path, sep=";", dtype={"id": str}, keep_default_na=False)
     df["instance"] = df["name"] + "#" + df["id"]
     df["time_ms"] = pd.to_numeric(df["time"], errors="coerce")
@@ -510,4 +514,155 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
             if text.get_text() == hero:
                 text.set_fontweight("semibold")
         fig.tight_layout(pad=0.25)
+        _save(fig, out)
+
+
+# ---- CPU cost against speedup ----------------------------------------------------------------------
+def has_cpu(config: Configuration) -> bool:
+    """Whether the executions record server and engine CPU time (SolidBench's raw output does)."""
+    return {"server_cpu_ms", "client_cpu_ms"} <= set(config.executions) \
+        and config.executions[["server_cpu_ms", "client_cpu_ms"]].notna().all().all()
+
+
+def cost_ratios(configs: list[Configuration], baseline: str, timeout_ms: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Per instance and per repetition, speedup and CPU ratios against the baseline.
+
+    Instances where any configuration times out (median time within 1% of `timeout_ms`) are left
+    out: their time is the timeout, not the query's. Returns (per-instance medians over
+    repetitions, the same per repetition), both with columns configuration, instance, speedup,
+    cpu_ratio, server_ratio, client_ratio, and the CPU seconds behind them.
+    """
+    runs = pd.concat({c.name: c.executions.assign(repetition=c.executions.groupby("instance").cumcount())
+                      for c in configs}, names=["configuration"]).reset_index(level=0)
+    runs["cpu_ms"] = runs["server_cpu_ms"] + runs["client_cpu_ms"]
+    medians = runs.groupby(["configuration", "instance"])[["time_ms", "server_cpu_ms", "client_cpu_ms", "cpu_ms"]].median()
+    timed_out = (medians["time_ms"] >= 0.99 * timeout_ms).groupby("instance").any()
+    kept = timed_out.index[~timed_out]
+
+    def ratios(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+        frame = frame[frame.index.get_level_values("instance").isin(kept)]
+        base = frame.xs(baseline, level="configuration")
+        out = []
+        for name in frame.index.get_level_values("configuration").unique():
+            own = frame.xs(name, level="configuration")
+            base_aligned = base.reindex(own.index)
+            out.append(pd.DataFrame({
+                "configuration": name,
+                "speedup": base_aligned["time_ms"] / own["time_ms"],
+                "cpu_ratio": own["cpu_ms"] / base_aligned["cpu_ms"],
+                "server_ratio": own["server_cpu_ms"] / base_aligned["server_cpu_ms"],
+                "client_ratio": own["client_cpu_ms"] / base_aligned["client_cpu_ms"],
+                "server_cpu_s": own["server_cpu_ms"] / 1000, "client_cpu_s": own["client_cpu_ms"] / 1000,
+                "time_s": own["time_ms"] / 1000}).reset_index())
+        return pd.concat(out, ignore_index=True)
+
+    per_repetition = runs.set_index(["configuration", "instance", "repetition"])[
+        ["time_ms", "server_cpu_ms", "client_cpu_ms", "cpu_ms"]]
+    return ratios(medians, ["instance"]), ratios(per_repetition, ["instance", "repetition"])
+
+
+def _geomean(values: pd.Series) -> float:
+    return float(np.exp(np.log(values).mean()))
+
+
+def cost_summary(per_instance: pd.DataFrame, per_repetition: pd.DataFrame) -> pd.DataFrame:
+    """Per configuration: geometric means over instances, with the range over repetitions."""
+    rows = []
+    for name, frame in per_instance.groupby("configuration", sort=False):
+        reps = per_repetition[per_repetition["configuration"] == name].groupby("repetition")
+        row = {"configuration": name, "instances": len(frame)}
+        for column in ("speedup", "cpu_ratio", "server_ratio", "client_ratio"):
+            row[column] = _geomean(frame[column])
+            by_rep = reps[column].apply(_geomean)
+            row[f"{column}_low"], row[f"{column}_high"] = float(by_rep.min()), float(by_rep.max())
+        row["faster_and_cheaper"] = int(((frame["speedup"] > 1) & (frame["cpu_ratio"] < 1)).sum())
+        row["server_cpu_s_total"] = float(frame["server_cpu_s"].sum())
+        row["client_cpu_s_total"] = float(frame["client_cpu_s"].sum())
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _ratio_axes(ax, values: np.ndarray, quadrant_label: bool = True) -> None:
+    """Square log-log axes around 1 that hold `values`, the quadrant to aim for shaded."""
+    span = max(np.abs(np.log10(values)).max() * 1.18, np.log10(3))
+    low, high = 10 ** -span, 10 ** span
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(low, high)
+    ax.set_ylim(low, high)
+    ax.set_aspect("equal")
+    # Decades when the range is wide, doublings when it is narrow: always evenly spaced on the log axis
+    steps = [10.0 ** k for k in range(-3, 4)] if span > np.log10(5) else [2.0 ** k for k in range(-4, 5)]
+    ticks = [t for t in steps if low <= t <= high]
+    if len(ticks) > 4:  # a narrow panel fits three labels: every other step, centred on 1
+        ticks = [t for t in ticks if round(math.log(t, steps[4] / steps[3])) % 2 == 0]
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_major_locator(FixedLocator(ticks))
+        axis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}×"))
+        axis.set_minor_formatter(NullFormatter())
+    ax.tick_params(which="minor", length=0)
+    ax.tick_params(axis="y", which="major", length=2.5)
+    ax.spines["left"].set_visible(True)
+    ax.add_patch(plt.Rectangle((low, 1), 1 - low, high - 1, color="#eef3fc", zorder=0, linewidth=0))
+    ax.axhline(1, color=HEADLINE_RULE, linewidth=0.8, zorder=1)
+    ax.axvline(1, color=HEADLINE_RULE, linewidth=0.8, zorder=1)
+    ax.plot([low, high], [low, high], color=HEADLINE_MUTED, linewidth=0.6, linestyle=(0, (2, 2)), zorder=1)
+    if quadrant_label:
+        ax.text(1 / 1.1, high / 1.15, "faster,\nless CPU", ha="right", va="top", fontsize=5.8, color="#4a6fb5",
+                linespacing=1.1)
+    # Along the diagonal's lower end, where the configurations worth having never are
+    ax.text(low * 1.5, low * 1.5 / 1.3, "speedup = extra CPU", rotation=45, rotation_mode="anchor",
+            ha="left", va="top", fontsize=5.3, color=HEADLINE_MUTED)
+
+
+def plot_cost(configs: list[Configuration], summary: pd.DataFrame, per_instance: pd.DataFrame, out: Path,
+              baseline: str, hero: str) -> None:
+    """Speedup against CPU cost: (a) every configuration, (b) the hero per instance.
+
+    Both axes are ratios to the baseline on log scales. Left of 1 uses less CPU (engine plus
+    Solid server), above 1 is faster; on the diagonal the speedup equals the extra CPU spent.
+    """
+    from matplotlib.lines import Line2D
+    slots = {c.name: c.slot for c in configs}
+    styles = {name: (BASELINE_STYLE if name == baseline else HEADLINE_STYLE[HERO] if name == hero
+                     else HEADLINE_STYLE.get(name, ("#9a9a9a", "solid", 1.2))) for name in slots}
+    mine = per_instance[per_instance["configuration"] == hero]
+
+    with plt.rc_context(_headline_rc()):
+        fig, axes = plt.subplots(1, 2, figsize=(COLUMN_IN, 1.9))
+
+        # (a) every configuration: geometric mean over instances, bars the range over repetitions
+        ax = axes[0]
+        _ratio_axes(ax, summary[["cpu_ratio_low", "cpu_ratio_high", "speedup_low", "speedup_high"]].to_numpy())
+        handles = []
+        for _, row in summary.sort_values("configuration", key=lambda c: c.map(slots)).iterrows():
+            name = row["configuration"]
+            color, size = styles[name][0], (5.5 if name == hero else 4.5)
+            ax.errorbar(row["cpu_ratio"], row["speedup"],
+                        xerr=[[row["cpu_ratio"] - row["cpu_ratio_low"]], [row["cpu_ratio_high"] - row["cpu_ratio"]]],
+                        yerr=[[row["speedup"] - row["speedup_low"]], [row["speedup_high"] - row["speedup"]]],
+                        fmt=MARKERS[slots[name]], markersize=size, color=color, markeredgecolor="white",
+                        markeredgewidth=0.6, elinewidth=0.7, capsize=0, zorder=4)
+            handles.append(Line2D([], [], linestyle="none", marker=MARKERS[slots[name]], markersize=size,
+                                  color=color, markeredgecolor="white", markeredgewidth=0.6,
+                                  label=f"{name} (baseline)" if name == baseline else name))
+        ax.set_title("(a) Geometric mean", fontsize=7, loc="left", pad=3)
+        ax.set_ylabel("Speedup", labelpad=2)
+
+        # (b) the hero, one point per instance
+        ax = axes[1]
+        _ratio_axes(ax, mine[["cpu_ratio", "speedup"]].to_numpy(), quadrant_label=False)
+        ax.scatter(mine["cpu_ratio"], mine["speedup"], s=8, facecolor="none", edgecolor=styles[hero][0],
+                   linewidth=0.6, zorder=3)
+        share = int(((mine["speedup"] > 1) & (mine["cpu_ratio"] < 1)).sum())
+        ax.set_title(f"(b) {hero}, per instance", fontsize=7, loc="left", pad=3)
+        low, high = ax.get_xlim()
+        ax.text(high / 1.15, low * 1.15, f"{share} of {len(mine)}\nfaster, less CPU", ha="right", va="bottom",
+                fontsize=5.8, color=HEADLINE_MUTED, linespacing=1.1)
+
+        for ax in axes:
+            ax.set_xlabel("CPU time", labelpad=2)
+        fig.legend(handles=handles[::-1], loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False, ncol=2,
+                   handletextpad=0.2, columnspacing=1.2, borderaxespad=0.0)
+        fig.tight_layout(pad=0.25, w_pad=1.0)
         _save(fig, out)
