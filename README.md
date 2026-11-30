@@ -51,6 +51,7 @@ together with the experiment's factor order, so pick the preset that matches it
 | preset | configurations, in combination order |
 | --- | --- |
 | `solidbench` (default) | adaptive-derived-resources, default, adaptive, …-composite-only, …-no-chain, …-individual-requests, …-pattern-only |
+| `solidbench-2026-11` | the `solidbench` set, then …-no-priority and …-extended-bound (the rerun of 2026-11-25 on) |
 | `solidbench-reduced` | adaptive, adaptive-derived-resources, adaptive-derived-resources-pattern-only, default |
 | `fedshop` | derived, derived-pattern-only, adaptive-only, derived-no-prio, default |
 | `fedshop-tracking` | derived, derived-pattern-only |
@@ -64,6 +65,29 @@ PYTHONPATH=src .venv/bin/python -m analysis.extract \
 `--timeout-ms` (default 180000) is the engine query timeout: it separates a
 timeout from a crash and sets the PAR-2 penalty. The data-v3..v5 runs used 300s,
 so re-run those with `--timeout-ms 300000`.
+
+### Headline figures
+
+`headline.py` draws the figures a paper leads with: result arrival over the whole
+workload against one baseline configuration. Time is divided per instance by the
+baseline's total time, so 1× is where the baseline ends; the line is the median over
+instances (each the median over its repetitions) and the band the lowest to highest of
+the per-repetition curves, i.e. run-to-run noise. `headline.pdf` is the lead figure
+(one highlighted configuration, `--hero`, with its gain over the baseline written on
+it); `arrival*.pdf` are the plainer variants and `milestones.pdf` the per-instance
+scatter. It reads FedShop's `query-executions.csv` and SolidBench's raw JSON; SolidBench
+has no reference answer, so there the row count most configurations agree on is used.
+
+```bash
+E=data-<name>/extracted/query-results-raw
+.venv/bin/python headline.py --out-dir output-<name>/headline --baseline "traversal only" \
+  --config "traversal only, default join=$E-default.json" --config "traversal only=$E-adaptive.json" \
+  --config "pattern-only=$E-adaptive-derived-resources-pattern-only.json" \
+  --config "derived full=$E-adaptive-derived-resources.json"
+```
+
+Configuration names are fixed (they set the colours): traversal only, default join;
+traversal only; pattern-only; derived full; final configuration.
 
 ## Adding an engine
 

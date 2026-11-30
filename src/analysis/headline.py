@@ -1,0 +1,513 @@
+"""Headline figures: result arrival over the whole workload, against a baseline configuration.
+
+Two figures, built from one jbr output file per configuration: FedShop's `query-executions.csv`
+(with the reference answer's size per instance) or SolidBench's `query-results-raw*.json`, which
+has no reference answer; there the reference is the row count most configurations agree on
+(see `fill_reference_rows`).
+
+- `arrival`  the normalized arrival curve. For every instance, time is divided by the
+  time the baseline needs for that instance (median over its replications), so every
+  instance has the same yardstick and long queries do not dominate; the y-axis is the
+  share of the reference answer delivered. This rescales time, it is not a ratio: the
+  baseline's own curve shows when within its run its rows arrive, and 1x is when it ends.
+  Per configuration: the median over replications gives one curve per instance, and the
+  figure draws the median over instances with the 25th-75th percentile band.
+- `milestones` per instance, the time the baseline needs to reach a milestone (first
+  row, half the answer, the whole answer) against the time other configurations need,
+  log-log with the diagonal. Points below it are faster than the baseline.
+
+Shares count rows as they arrive, capped at the reference answer's size, so an
+instance that returns duplicates cannot exceed 1 and one that misses rows ends below 1.
+Instances whose reference answer is empty have no arrival curve and are left out
+(listed in the summary).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+from matplotlib import patheffects
+from matplotlib.transforms import Bbox
+from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
+import numpy as np
+import pandas as pd
+
+from .config import THEMES, series_dash
+
+# The normalized time axis: from 1/1000 to 2x the baseline's time, log-spaced. The figure trims
+# the empty start (see `plot_arrival`), so the grid can be wide enough for any baseline.
+GRID = np.logspace(-3, math.log10(2), 600)
+TICKS = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1, 1.5, 2]
+MILESTONES = (("first", "First row"), ("half", "Half the answer"), ("last", "Whole answer"))
+
+# Colour and dash slot per configuration, fixed whichever configurations or baseline a figure
+# shows: a configuration keeps its colour across every figure of the paper.
+SLOTS = {
+    "pattern-only": 0,
+    "derived full": 1,
+    "final configuration": 2,
+    "traversal only": 3,
+    "traversal only, default join": 4,
+}
+
+
+@dataclass(frozen=True)
+class Configuration:
+    """One configuration's executions and how the figures name and draw it."""
+    name: str
+    executions: pd.DataFrame
+
+    @property
+    def slot(self) -> int:
+        """Categorical slot (colour and dash) of this configuration."""
+        if self.name not in SLOTS:
+            raise ValueError(f"no colour for configuration {self.name!r}: name it as in SLOTS ({', '.join(SLOTS)})")
+        return SLOTS[self.name]
+
+
+def load_executions(path: Path) -> pd.DataFrame:
+    """One row per measured execution: instance, total time and sorted arrival times (ms).
+
+    A `.json` file is jbr's raw SolidBench output: it has no reference answer, so
+    `reference_rows` is -1 until `fill_reference_rows` sets it.
+    """
+    if path.suffix == ".json":
+        df = pd.DataFrame(json.loads(path.read_text()))
+        df["id"] = df["id"].astype(str)
+        df["instance"] = df["name"] + "#" + df["id"]
+        df["time_ms"] = pd.to_numeric(df["time"], errors="coerce")
+        df["delivered"] = pd.to_numeric(df["results"], errors="coerce").fillna(0).astype(int)
+        df["reference_rows"] = -1
+        df["arrivals"] = df["timestamps"].apply(lambda ts: sorted(float(t) for t in ts or []))
+        return df[["name", "id", "instance", "time_ms", "reference_rows", "arrivals", "delivered"]]
+    df = pd.read_csv(path, sep=";", dtype={"id": str}, keep_default_na=False)
+    df["instance"] = df["name"] + "#" + df["id"]
+    df["time_ms"] = pd.to_numeric(df["time"], errors="coerce")
+    df["reference_rows"] = pd.to_numeric(df["referenceRows"], errors="coerce").fillna(0).astype(int)
+    df["arrivals"] = df["timestamps"].apply(
+        lambda s: sorted(float(t) for t in str(s).split()) if str(s).strip() else [])
+    return df[["name", "id", "instance", "time_ms", "reference_rows", "arrivals"]]
+
+
+def fill_reference_rows(configs: list[Configuration]) -> list[Configuration]:
+    """Give executions without a reference answer one: the row count most configurations agree on.
+
+    Per configuration and instance the median delivered count over replications; the reference
+    is the most common of those (the largest on a tie). A configuration that returns duplicates
+    or misses rows is outvoted, so its share is capped or ends below 1 as with a real reference.
+    """
+    if all((c.executions["reference_rows"] >= 0).all() for c in configs):
+        return configs
+    medians = pd.concat({c.name: c.executions.groupby("instance")["delivered"].median().round()
+                         for c in configs}, axis=1)
+    reference = medians.apply(lambda row: max(row.dropna().value_counts().pipe(
+        lambda counts: counts[counts == counts.max()].index)), axis=1).astype(int)
+    filled = []
+    for config in configs:
+        executions = config.executions.copy()
+        missing = executions["reference_rows"] < 0
+        executions.loc[missing, "reference_rows"] = executions.loc[missing, "instance"].map(reference)
+        filled.append(Configuration(config.name, executions))
+    return filled
+
+
+def _share(arrivals: list[float], reference_rows: int, times: np.ndarray) -> np.ndarray:
+    """Share of the reference answer delivered by each of `times` (ms), capped at 1."""
+    counts = np.searchsorted(np.asarray(arrivals), times, side="right")
+    return np.minimum(counts / reference_rows, 1.0)
+
+
+def _milestone_ms(arrivals: list[float], reference_rows: int, which: str) -> float:
+    """When a milestone was reached in one execution (ms), NaN if it never was."""
+    needed = {"first": 1, "half": math.ceil(reference_rows / 2), "last": reference_rows}[which]
+    return arrivals[needed - 1] if len(arrivals) >= needed else math.nan
+
+
+def baseline_times(baseline: pd.DataFrame) -> pd.Series:
+    """Pattern-only's time per instance: the median total time over its replications (ms)."""
+    return baseline.groupby("instance")["time_ms"].median()
+
+
+def arrival_curves(config: Configuration, baseline_ms: pd.Series) -> pd.DataFrame:
+    """Per instance, the median share over replications at every point of GRID."""
+    curves = {}
+    for instance, runs in config.executions.groupby("instance"):
+        reference = int(runs["reference_rows"].iloc[0])
+        if reference == 0 or instance not in baseline_ms.index:
+            continue
+        times = GRID * baseline_ms[instance]
+        shares = np.vstack([_share(a, reference, times) for a in runs["arrivals"]])
+        curves[instance] = np.median(shares, axis=0)
+    return pd.DataFrame(curves, index=GRID)
+
+
+def repetition_curves(config: Configuration, baseline_ms: pd.Series) -> np.ndarray:
+    """One workload curve per repetition (repetitions x GRID): the median share over instances.
+
+    Repetition k of an instance is its k-th execution in the file, so curve k is the k-th pass
+    over the workload. The spread of these curves is the run-to-run noise of the median line.
+    """
+    shares: dict[int, list[np.ndarray]] = {}
+    for instance, runs in config.executions.groupby("instance", sort=False):
+        reference = int(runs["reference_rows"].iloc[0])
+        if reference == 0 or instance not in baseline_ms.index:
+            continue
+        times = GRID * baseline_ms[instance]
+        for k, arrivals in enumerate(runs["arrivals"]):
+            shares.setdefault(k, []).append(_share(arrivals, reference, times))
+    complete = [k for k, rows in shares.items() if len(rows) == max(len(r) for r in shares.values())]
+    return np.stack([np.median(np.vstack(shares[k]), axis=0) for k in sorted(complete)])
+
+
+def milestone_times(config: Configuration) -> pd.DataFrame:
+    """Per instance and milestone, the median time over replications (s).
+
+    NaN when the milestone was reached in fewer than half the replications, so a
+    configuration that usually misses rows does not get a time from its lucky runs.
+    """
+    rows = []
+    for instance, runs in config.executions.groupby("instance"):
+        reference = int(runs["reference_rows"].iloc[0])
+        if reference == 0:
+            continue
+        row = {"instance": instance, "template": runs["name"].iloc[0]}
+        for which, _ in MILESTONES:
+            values = np.array([_milestone_ms(a, reference, which) for a in runs["arrivals"]])
+            reached = values[~np.isnan(values)]
+            row[which] = np.median(reached) / 1000 if len(reached) * 2 >= len(values) else math.nan
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("instance")
+
+
+def crossing(x: np.ndarray, y: np.ndarray, level: float) -> float:
+    """The first x at which a non-decreasing curve reaches `level`, NaN if it never does."""
+    above = np.nonzero(y >= level)[0]
+    return float(x[above[0]]) if len(above) else math.nan
+
+
+def summarize(configs: list[Configuration], curves: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Headline numbers per configuration, read off the median curve.
+
+    `time_to_X` is the normalized time at which the median instance has X of its answer;
+    `area` is the mean share over log-time from 0.01x up to the baseline's time (1.0 = everything
+    at once, a diefficiency-style summary of continuous delivery).
+    """
+    rows = []
+    inside = (GRID >= 0.01) & (GRID <= 1.0)
+    for config in configs:
+        median = curves[config.name].median(axis=1).to_numpy()
+        rows.append({
+            "configuration": config.name,
+            "instances": curves[config.name].shape[1],
+            "time_to_10%": crossing(GRID, median, 0.1),
+            "time_to_50%": crossing(GRID, median, 0.5),
+            "time_to_90%": crossing(GRID, median, 0.9),
+            "time_to_100%": crossing(GRID, median, 1.0),
+            "share_at_baseline_time": float(np.interp(1.0, GRID, median)),
+            "area": float(np.trapezoid(median[inside], np.log10(GRID[inside])) / np.log10(GRID[inside][-1] / GRID[0])),
+        })
+    return pd.DataFrame(rows)
+
+
+# ---- Paper style -------------------------------------------------------------------------------
+# Sized and set for the ACM two-column layout VLDB and SIGMOD use (sigconf): 3.33 in column,
+# 7.0 in text width, Libertine-family serif at the caption's size. Fonts are embedded as
+# TrueType (pdf.fonttype 42): ACM and VLDB reject the Type 3 fonts matplotlib writes otherwise.
+COLUMN_IN, TEXT_IN = 3.33, 7.0
+INK, MUTED, GRIDLINE = "#1a1a1a", "#6b6b6b", "#dcdcdc"
+MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]  # per slot, so shape carries identity in print
+
+
+def _register_fonts() -> str:
+    """Make Libertinus Serif (the ACM template's face) available; fall back to any serif."""
+    from matplotlib import font_manager
+    for folder in (Path.home() / ".local/share/fonts", Path("/usr/share/fonts")):
+        for path in folder.rglob("LibertinusSerif-*.[ot]tf") if folder.exists() else []:
+            font_manager.fontManager.addfont(str(path))
+    names = {f.name for f in font_manager.fontManager.ttflist}
+    return "Libertinus Serif" if "Libertinus Serif" in names else "serif"
+
+
+PAPER_RC = {
+    "font.family": _register_fonts(),
+    "font.size": 8, "axes.labelsize": 8, "xtick.labelsize": 7, "ytick.labelsize": 7, "legend.fontsize": 7,
+    "axes.titlesize": 8, "mathtext.fontset": "stix",
+    "pdf.fonttype": 42, "ps.fonttype": 42,
+    "axes.linewidth": 0.6, "axes.edgecolor": INK, "axes.labelcolor": INK, "text.color": INK,
+    "xtick.color": INK, "ytick.color": INK,
+    "xtick.direction": "in", "ytick.direction": "in", "xtick.top": True, "ytick.right": True,
+    "xtick.major.size": 3, "ytick.major.size": 3, "xtick.minor.size": 1.5, "ytick.minor.size": 1.5,
+    "xtick.major.width": 0.6, "ytick.major.width": 0.6, "xtick.minor.width": 0.4, "ytick.minor.width": 0.4,
+    "lines.linewidth": 1.2, "legend.frameon": False, "legend.handlelength": 2.4, "legend.columnspacing": 1.2,
+    "axes.grid": False, "figure.facecolor": "white", "axes.facecolor": "white", "savefig.facecolor": "white",
+}
+
+
+def _save(fig, out: Path) -> None:
+    """Vector PDF for the paper, PNG for a quick look."""
+    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight", pad_inches=0.02)
+    fig.savefig(out.with_suffix(".png"), dpi=300, bbox_inches="tight", pad_inches=0.02)
+    plt.close(fig)
+
+
+def _start(curves: dict[str, pd.DataFrame]) -> float:
+    """Where the time axis starts: the largest tick below the first time any band leaves zero."""
+    first = min((GRID[np.argmax(frame.quantile(0.75, axis=1).to_numpy() > 0)]
+                 for frame in curves.values() if (frame.quantile(0.75, axis=1) > 0).any()), default=0.1)
+    return max([t for t in TICKS if t <= first * 0.8], default=GRID[0])
+
+
+BANDS = {
+    "iqr": "25th–75th percentile over instances",
+    "range95": "2.5th–97.5th percentile over instances",
+    "ci95": "95% bootstrap confidence interval of the median (instances resampled 1,000 times)",
+    "repetitions": "lowest to highest of the per-repetition median curves (run-to-run noise)",
+}
+
+
+def band(frame: pd.DataFrame, kind: str, resamples: int = 1000, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Lower and upper edge of a band around the median curve, per point of GRID (see BANDS).
+
+    `iqr` and `range95` describe how instances differ; `ci95` how certain the median curve is:
+    the instances are resampled with replacement and the median curve recomputed each time.
+    """
+    values = frame.to_numpy()  # grid points x instances
+    if kind == "iqr":
+        return np.quantile(values, 0.25, axis=1), np.quantile(values, 0.75, axis=1)
+    if kind == "range95":
+        return np.quantile(values, 0.025, axis=1), np.quantile(values, 0.975, axis=1)
+    if kind == "ci95":
+        rng = np.random.default_rng(seed)
+        picks = rng.integers(0, values.shape[1], size=(resamples, values.shape[1]))
+        medians = np.stack([np.median(values[:, pick], axis=1) for pick in picks])
+        return np.quantile(medians, 0.025, axis=0), np.quantile(medians, 0.975, axis=0)
+    raise ValueError(f"unknown band {kind!r}: one of {', '.join(BANDS)}")
+
+
+def plot_arrival(configs: list[Configuration], curves: dict[str, pd.DataFrame], out: Path,
+                 baseline: str, scale: str = "log", bands: str | None = "iqr", theme_name: str = "light",
+                 per_repetition: dict[str, np.ndarray] | None = None) -> None:
+    """The headline figure, one column wide: median normalized arrival curve per configuration, IQR band.
+
+    `scale` is the time axis: "log" (from where results start, up to 2x) or "linear" (0 to 1.25x,
+    where early differences are compressed but distances read as plain time). With
+    `bands="repetitions"`, `per_repetition` holds each configuration's repetition_curves.
+    """
+    colors = THEMES[theme_name]["series"]
+    with plt.rc_context(PAPER_RC):
+        fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.3))
+        ax.grid(True, axis="y", color=GRIDLINE, linewidth=0.4)
+        ax.set_axisbelow(True)
+        ordered = sorted(configs, key=lambda c: c.slot)
+        for config in ordered:
+            frame = curves[config.name]
+            median = frame.median(axis=1)
+            if bands == "repetitions":
+                low, high = per_repetition[config.name].min(axis=0), per_repetition[config.name].max(axis=0)
+                ax.fill_between(GRID, low, high, color=colors[config.slot], alpha=0.15, linewidth=0)
+            elif bands:
+                low, high = band(frame, bands)
+                ax.fill_between(GRID, low, high, color=colors[config.slot], alpha=0.15, linewidth=0)
+            ax.plot(GRID, median, color=colors[config.slot], linestyle=series_dash(config.slot), label=config.name)
+        # When the baseline is the slowest, nothing changes after it ends: the axis stops at 1
+        done_at_baseline = all(np.allclose(curves[c.name].median(axis=1)[GRID >= 1], curves[c.name].median(axis=1)[GRID >= 1].iloc[0])
+                               for c in ordered)
+        if not done_at_baseline:
+            ax.axvline(1.0, color=MUTED, linewidth=0.6, linestyle=(0, (1, 1.5)))
+            ax.text(1.06, 0.5, f"{baseline} ends", rotation=90, va="center", ha="left", fontsize=6.5, color=MUTED)
+        if scale == "log":
+            ax.set_xscale("log")
+            ax.set_xlim(_start(curves), 1.0 if done_at_baseline else GRID[-1])
+            ax.xaxis.set_major_locator(FixedLocator(TICKS))
+            ax.xaxis.set_minor_formatter(NullFormatter())
+        else:
+            right = 1.0 if done_at_baseline else 1.25
+            ax.set_xlim(0, right)
+            ax.xaxis.set_major_locator(FixedLocator([t for t in (0, 0.25, 0.5, 0.75, 1.0, 1.25) if t <= right]))
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
+        ax.set_ylim(0, 1.0)
+        ax.yaxis.set_major_locator(FixedLocator([0, 0.25, 0.5, 0.75, 1.0]))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v * 100:g}"))
+        ax.set_xlabel(f"Time relative to {baseline}'s execution time" + (" (log scale)" if scale == "log" else ""))
+        ax.set_ylabel("Answer delivered (%)")
+        fig.legend(*ax.get_legend_handles_labels(), loc="lower center", bbox_to_anchor=(0.5, 1.0),
+                   ncol=3 if len(ordered) > 4 else len(ordered), borderaxespad=0.2)
+        fig.tight_layout(pad=0.2)
+        _save(fig, out)
+
+
+def plot_milestones(baseline: Configuration, others: list[Configuration], times: dict[str, pd.DataFrame],
+                    out: Path, theme_name: str = "light") -> pd.DataFrame:
+    """Per-instance scatter of milestone times against the baseline, one panel per milestone, text width."""
+    colors = THEMES[theme_name]["series"]
+    base = times[baseline.name]
+    finite = pd.concat([times[c.name][[m for m, _ in MILESTONES]] for c in [baseline, *others]]).stack()
+    low, high = max(finite[finite > 0].min() * 0.7, 0.05), finite.max() * 1.4
+    table = []
+    with plt.rc_context(PAPER_RC):
+        fig, axes = plt.subplots(1, len(MILESTONES), figsize=(TEXT_IN, 2.45), sharey=True)
+        for index, (ax, (which, label)) in enumerate(zip(axes, MILESTONES)):
+            ax.plot([low, high], [low, high], color=MUTED, linewidth=0.6, zorder=1)
+            for config in others:
+                joined = base[[which]].join(times[config.name][[which]], lsuffix="_base", rsuffix="_other", how="inner")
+                color, marker = colors[config.slot], MARKERS[config.slot]
+                reached = joined.dropna()
+                missed = joined[joined[f"{which}_base"].notna() & joined[f"{which}_other"].isna()]
+                ax.scatter(reached[f"{which}_base"], reached[f"{which}_other"], s=11, color=color, marker=marker,
+                           edgecolor="white", linewidth=0.3, label=config.name, zorder=3)
+                # Not reached in most replications: hollow, on the top edge
+                ax.scatter(missed[f"{which}_base"], [high / 1.12] * len(missed), s=12, facecolor="none",
+                           edgecolor=color, linewidth=0.7, marker=marker, zorder=3)
+                ratio = reached[f"{which}_other"] / reached[f"{which}_base"]
+                table.append({"milestone": label, "configuration": config.name, "instances": len(reached),
+                              "not_reached": len(missed), "faster": int((ratio < 1).sum()),
+                              "geomean_ratio": float(np.exp(np.log(ratio).mean())) if len(ratio) else math.nan,
+                              "median_ratio": float(ratio.median()) if len(ratio) else math.nan})
+            ax.set_xscale("log"); ax.set_yscale("log")
+            ax.set_xlim(low, high); ax.set_ylim(low, high)
+            ax.set_aspect("equal")
+            for axis in (ax.xaxis, ax.yaxis):
+                axis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
+                axis.set_minor_formatter(NullFormatter())
+            ax.set_xlabel(f"{baseline.name} (s)")
+            ax.set_title(f"({chr(ord('a') + index)}) {label}", loc="left", pad=3)
+        axes[0].set_ylabel("Configuration (s)")
+        # Inside the first panel, top left: far above the diagonal, where (almost) no instance lies
+        axes[0].legend(loc="upper left", borderaxespad=0.4, handletextpad=0.2, markerscale=1.4,
+                       frameon=True, framealpha=0.9, edgecolor="none", fancybox=False)
+        fig.tight_layout(pad=0.2, w_pad=1.2)
+        _save(fig, out)
+    return pd.DataFrame(table)
+
+
+# ---- Headline figure -----------------------------------------------------------------------------
+# The single figure the paper leads with. One accent colour for the final configuration, the
+# baseline in near-black, every other configuration in a quieter tone with its own dash, and the
+# two gains that matter written on the plot. Set in Inter so it reads as a figure, not as text.
+HERO = "final configuration"
+HEADLINE_STYLE = {  # colour, dash, width
+    HERO: ("#1449c2", "solid", 2.0),
+    "derived full": ("#6d97df", (0, (4.5, 1.6)), 1.3),
+    "pattern-only": ("#a3bfe9", (0, (1.2, 1.4)), 1.4),
+    "traversal only": ("#9a9a9a", (0, (4.5, 1.6)), 1.3),
+    "traversal only, default join": ("#9a9a9a", "solid", 1.3),
+}
+BASELINE_STYLE = ("#2b2b2b", "solid", 1.3)
+HEADLINE_INK, HEADLINE_MUTED, HEADLINE_RULE = "#222222", "#6e6e6e", "#e6e6e6"
+
+
+def _headline_rc() -> dict:
+    from matplotlib import font_manager
+    names = {f.name for f in font_manager.fontManager.ttflist}
+    family = "Inter" if "Inter" in names else "sans-serif"
+    return {**PAPER_RC, "font.family": family, "font.size": 7.5, "axes.labelsize": 7.5,
+            "xtick.labelsize": 7, "ytick.labelsize": 7, "legend.fontsize": 7,
+            "axes.edgecolor": HEADLINE_MUTED, "axes.labelcolor": HEADLINE_INK, "text.color": HEADLINE_INK,
+            "xtick.color": HEADLINE_MUTED, "ytick.color": HEADLINE_MUTED,
+            "xtick.direction": "out", "ytick.direction": "out", "xtick.top": False, "ytick.right": False,
+            "xtick.major.size": 2.5, "ytick.major.size": 0, "xtick.major.width": 0.6,
+            "axes.spines.top": False, "axes.spines.right": False, "axes.spines.left": False,
+            "lines.solid_capstyle": "round", "lines.dash_capstyle": "butt"}
+
+
+def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame], out: Path, baseline: str,
+                  per_repetition: dict[str, np.ndarray] | None = None, hero: str = HERO) -> None:
+    """The paper's lead figure: linear time up to the baseline's end, repetition bands, gains annotated."""
+    medians = {c.name: curves[c.name].median(axis=1) for c in configs}
+    done = all(np.isclose(m[GRID <= 1].iloc[-1], m.iloc[-1]) for m in medians.values())
+    right = 1.0 if done else 1.25
+    order = [baseline] + [c.name for c in sorted(configs, key=lambda c: c.slot) if c.name not in (baseline, hero)] \
+        + ([hero] if hero in medians and hero != baseline else [])
+
+    with plt.rc_context(_headline_rc()):
+        fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.15))
+        ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
+        ax.set_axisbelow(True)
+        for name in order:
+            color, dash, width = (BASELINE_STYLE if name == baseline else HEADLINE_STYLE[HERO] if name == hero
+                                  else HEADLINE_STYLE.get(name, ("#9a9a9a", "solid", 1.2)))
+            # Each line stops where its answer is complete, marked with a dot
+            end = crossing(GRID, medians[name].to_numpy(), 1.0)
+            shown = GRID <= (end if end <= right else GRID[-1])
+            if per_repetition is not None:
+                reps = per_repetition[name]
+                ax.fill_between(GRID[shown], reps.min(axis=0)[shown], reps.max(axis=0)[shown], color=color,
+                                alpha=0.22 if name == hero else 0.14, linewidth=0, zorder=2)
+            ax.plot(GRID[shown], medians[name][shown], color=color, linestyle=dash, linewidth=width,
+                    zorder=4 if name == hero else 3, label=name)
+            if end <= right:
+                ax.plot([end], [1.0], marker="o", markersize=3.2, color=color, markeredgecolor="white",
+                        markeredgewidth=0.6, zorder=5, clip_on=False)
+
+        if hero in medians and hero != baseline:
+            # The gains, read off the median curves: how much sooner the hero gets there
+            # Each gain is labelled where its text crosses the fewest curve points: centred above
+            # the arrow, left of its head or right of its tail, whichever is clearest
+            ax.set_xlim(0, right)
+            ax.set_ylim(0, 1.0)
+            renderer = fig.canvas.get_renderer()
+            # The curves as dense points, steep jumps included (a curve can rise 50% between grid points)
+            steps = np.linspace(0, 1, 25)[:, None]
+            points = np.concatenate([
+                np.column_stack([(GRID[:-1] + steps * np.diff(GRID)).ravel(),
+                                 (m.to_numpy()[:-1] + steps * np.diff(m.to_numpy())).ravel()])
+                for m in medians.values()])
+            halo = [patheffects.withStroke(linewidth=2.4, foreground="white")]
+            taken = []
+            for level, words in ((0.1, "to the first 10%"), (0.5, "to half the answer")):
+                slow = crossing(GRID, medians[baseline].to_numpy(), level)
+                fast = crossing(GRID, medians[hero].to_numpy(), level)
+                if not (fast < slow):
+                    continue
+                ax.annotate("", xy=(fast, level), xytext=(slow, level), zorder=6,
+                            arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18",
+                                            color=HEADLINE_INK, linewidth=0.7, shrinkA=1.5, shrinkB=1.5))
+                best = None
+                for x, ha in (((fast + slow) / 2, "center"), (fast - 0.02, "right"), (slow + 0.02, "left")):
+                    texts = [ax.text(x, level + 0.035, words, ha=ha, va="bottom", fontsize=6, color=HEADLINE_MUTED,
+                                     zorder=6, path_effects=halo),
+                             ax.text(x, level + 0.085, f"{slow / fast:.1f}× sooner", ha=ha, va="bottom", fontsize=7,
+                                     fontweight="semibold", color=HEADLINE_INK, zorder=6, path_effects=halo)]
+                    box = Bbox.union([t.get_window_extent(renderer) for t in texts]).transformed(ax.transData.inverted())
+                    hits = int(((points[:, 0] >= box.x0) & (points[:, 0] <= box.x1) &
+                                (points[:, 1] >= box.y0) & (points[:, 1] <= box.y1)).sum())
+                    outside = box.x0 < 0 or box.x1 > right
+                    overlap = any(box.overlaps(other) for other in taken)
+                    score = hits + 10_000 * (outside or overlap)
+                    if best is None or score < best[0]:
+                        if best is not None:
+                            for t in best[2]:
+                                t.remove()
+                        best = (score, box, texts)
+                    else:
+                        for t in texts:
+                            t.remove()
+                taken.append(best[1])
+
+        ax.set_xlim(0, right)
+        ax.set_ylim(0, 1.0)
+        ax.xaxis.set_major_locator(FixedLocator([t for t in (0, 0.25, 0.5, 0.75, 1.0, 1.25) if t <= right]))
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: "0" if v == 0 else f"{v:g}×"))
+        ax.yaxis.set_major_locator(FixedLocator([0, 0.25, 0.5, 0.75, 1.0]))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v * 100:g}%"))
+        ax.tick_params(axis="y", pad=2)
+        ax.set_xlabel(f"Time, relative to {baseline}'s total time", labelpad=3)
+        ax.set_ylabel("Answer delivered", labelpad=3)
+        handles, labels = ax.get_legend_handles_labels()
+        ranked = sorted(zip(handles, labels), key=lambda hl: order[::-1].index(hl[1]))
+        # Above the plot: where the curves rise differs per benchmark, so no corner is always free
+        legend = ax.legend(*zip(*ranked), loc="lower left", bbox_to_anchor=(-0.02, 1.02), frameon=False, ncol=2,
+                           handlelength=2.8, labelspacing=0.3, columnspacing=1.4, borderaxespad=0.0)
+        for text in legend.get_texts():
+            if text.get_text() == hero:
+                text.set_fontweight("semibold")
+        fig.tight_layout(pad=0.25)
+        _save(fig, out)
