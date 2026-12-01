@@ -1,0 +1,7 @@
+milestone,configuration,instances,not_reached,faster,geomean_ratio,median_ratio
+First row,pattern-only,62,0,38,0.8447416358383291,0.7731196707002783
+First row,derived full,62,0,38,0.8012488911363866,0.7960947015525071
+Half the answer,pattern-only,62,0,38,0.7916033577442793,0.8436516080702036
+Half the answer,derived full,62,0,40,0.7481538138789764,0.7501935844634406
+Whole answer,pattern-only,62,0,36,0.7808986924908555,0.8679700202686149
+Whole answer,derived full,62,0,39,0.7578596128467241,0.8061019652073887

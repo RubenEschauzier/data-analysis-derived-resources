@@ -466,7 +466,7 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
                 for m in medians.values()])
             halo = [patheffects.withStroke(linewidth=2.4, foreground="white")]
             taken = []
-            for level, words in ((0.1, "to the first 10%"), (0.5, "to half the answer")):
+            for level, words in ((0.1, "to the first 10%"), (0.5, "to half the answer"), (1.0, "to the whole answer")):
                 slow = crossing(GRID, medians[baseline].to_numpy(), level)
                 fast = crossing(GRID, medians[hero].to_numpy(), level)
                 if not (fast < slow):
@@ -474,16 +474,20 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
                 ax.annotate("", xy=(fast, level), xytext=(slow, level), zorder=6,
                             arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18",
                                             color=HEADLINE_INK, linewidth=0.7, shrinkA=1.5, shrinkB=1.5))
+                # Above the arrow, except near the top, where there is no room before the legend
+                below = level > 0.85
+                va, words_y, gain_y = ("top", level - 0.1, level - 0.035) if below else \
+                    ("bottom", level + 0.035, level + 0.085)
                 best = None
                 for x, ha in (((fast + slow) / 2, "center"), (fast - 0.02, "right"), (slow + 0.02, "left")):
-                    texts = [ax.text(x, level + 0.035, words, ha=ha, va="bottom", fontsize=6, color=HEADLINE_MUTED,
+                    texts = [ax.text(x, words_y, words, ha=ha, va=va, fontsize=6, color=HEADLINE_MUTED,
                                      zorder=6, path_effects=halo),
-                             ax.text(x, level + 0.085, f"{slow / fast:.1f}× sooner", ha=ha, va="bottom", fontsize=7,
+                             ax.text(x, gain_y, f"{slow / fast:.1f}× sooner", ha=ha, va=va, fontsize=7,
                                      fontweight="semibold", color=HEADLINE_INK, zorder=6, path_effects=halo)]
                     box = Bbox.union([t.get_window_extent(renderer) for t in texts]).transformed(ax.transData.inverted())
                     hits = int(((points[:, 0] >= box.x0) & (points[:, 0] <= box.x1) &
                                 (points[:, 1] >= box.y0) & (points[:, 1] <= box.y1)).sum())
-                    outside = box.x0 < 0 or box.x1 > right
+                    outside = box.x0 < 0 or box.x1 > right or box.y0 < 0 or box.y1 > 1.0
                     overlap = any(box.overlaps(other) for other in taken)
                     score = hits + 10_000 * (outside or overlap)
                     if best is None or score < best[0]:
