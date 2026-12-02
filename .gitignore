@@ -11,3 +11,7 @@ data-instance0-*/
 output-fedshop-v1/
 output-fedshop-full-*/
 output-solidbench-*/
+data-fedshop-n-pods-*/
+output-fedshop-n-pods-*/
+data-fedshop-pod-size-*/
+output-fedshop-pod-size-*/

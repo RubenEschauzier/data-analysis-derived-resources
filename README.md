@@ -52,6 +52,7 @@ together with the experiment's factor order, so pick the preset that matches it
 | --- | --- |
 | `solidbench` (default) | adaptive-derived-resources, default, adaptive, …-composite-only, …-no-chain, …-individual-requests, …-pattern-only |
 | `solidbench-2026-11` | the `solidbench` set, then …-no-priority and …-extended-bound (the rerun of 2026-11-25 on) |
+| `solidbench-2026-12` | adaptive-derived-resources (now with extended blocks and bound composites), default, adaptive, …-pattern-only (from 2026-12-02) |
 | `solidbench-reduced` | adaptive, adaptive-derived-resources, adaptive-derived-resources-pattern-only, default |
 | `fedshop` | derived, derived-pattern-only, adaptive-only, derived-no-prio, default |
 | `fedshop-tracking` | derived, derived-pattern-only |

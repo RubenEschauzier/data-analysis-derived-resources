@@ -46,6 +46,14 @@ PRESETS: dict[str, list[str]] = {
         "adaptive-derived-resources-no-priority",
         "adaptive-derived-resources-extended-bound",
     ],
+    # SolidBench from 2026-12-02 on: derived full (now with extended blocks and bound composites),
+    # the two baselines and pattern-only.
+    "solidbench-2026-12": [
+        "adaptive-derived-resources",
+        "default",
+        "adaptive",
+        "adaptive-derived-resources-pattern-only",
+    ],
     # SolidBench, reduced set of configurations.
     "solidbench-reduced": [
         "adaptive",
