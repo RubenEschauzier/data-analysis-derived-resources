@@ -221,6 +221,194 @@ def summarize(configs: list[Configuration], curves: dict[str, pd.DataFrame]) -> 
     return pd.DataFrame(rows)
 
 
+# ---- Paired speedups ---------------------------------------------------------------------------
+# The gains to quote. The median curve's crossings are not speedups: where the median curve
+# reaches a level is the median over instances of the time to that level, taken per configuration,
+# so their ratio compares the middle instance of one configuration with the middle instance of
+# another, usually a different instance. When a configuration speeds up only part of the workload,
+# the times split into an early and a late group, and the ratio jumps to the gap between the groups
+# as soon as the middle instance changes group (FedShop, final configuration against pattern-only:
+# 2.5x to the first 10% from the curves, 1.37x paired; the 25 instances it speeds up get there
+# 3x sooner, the other 53 0.96x). Paired: per instance, the geometric mean over repetitions of
+# the time to the milestone, the ratio baseline / configuration, then the geometric mean over
+# instances, so a 2x gain and a 2x loss cancel and long queries weigh no more than short ones.
+# Repetitions are not paired one to one (repetition k of two configurations has nothing in common);
+# the ratio of the per-instance geometric means equals the geometric mean over every pairing.
+PAIRED_MILESTONES = (("first", "first result"), (0.1, "first 10%"), (0.5, "half the answer"),
+                     (1.0, "whole answer"), ("end", "query end"))
+
+
+def _time_to(arrivals: list[float], reference_rows: int, level) -> float:
+    """When one execution reached a milestone (ms): the first result or a share of the reference answer."""
+    needed = 1 if level == "first" else max(1, math.ceil(level * reference_rows))
+    return arrivals[needed - 1] if len(arrivals) >= needed else math.nan
+
+
+def instance_milestones(config: Configuration, timeout_ms: float) -> pd.DataFrame:
+    """Per instance and milestone, the geometric mean time over repetitions (ms) and whether it is censored.
+
+    A repetition that never reached a milestone (it timed out or missed rows), or that ran into the
+    timeout for `end`, counts at `timeout_ms`, and the instance's time is then marked censored: it is a
+    lower bound, not a time.
+    """
+    rows = {}
+    for instance, runs in config.executions.groupby("instance"):
+        reference = int(runs["reference_rows"].iloc[0])
+        if reference <= 0:
+            continue
+        row = {"template": runs["name"].iloc[0]}
+        for level, _ in PAIRED_MILESTONES:
+            if level == "end":
+                values = runs["time_ms"].to_numpy(float)
+                censored = values >= 0.99 * timeout_ms
+            else:
+                values = np.array([_time_to(a, reference, level) for a in runs["arrivals"]], float)
+                censored = np.isnan(values)
+            values = np.where(censored, timeout_ms, np.maximum(values, 1.0))
+            row[level] = float(np.exp(np.log(values).mean()))
+            row[f"censored_{level}"] = bool(censored.any())
+        rows[instance] = row
+    return pd.DataFrame.from_dict(rows, orient="index")
+
+
+def paired_speedups(baseline: Configuration, config: Configuration, timeout_ms: float,
+                    resamples: int = 2000, seed: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Per milestone, the geometric mean over instances of baseline time / configuration time.
+
+    `speedup` and its 95% interval (`ci_low`, `ci_high`; bootstrap over instances) use the instances
+    where both reached the milestone in every repetition. `at_least` also counts the instances where
+    only the baseline did not, at the timeout: their speedup is a lower bound, and so is this mean.
+    `excluded_config` counts instances the configuration did not reach but the baseline did, which
+    neither number includes. Returns (summary, per-instance speedups).
+    """
+    rng = np.random.default_rng(seed)
+    base, conf = instance_milestones(baseline, timeout_ms), instance_milestones(config, timeout_ms)
+    shared = base.index.intersection(conf.index)
+    base, conf = base.loc[shared], conf.loc[shared]
+    rows, per_instance = [], []
+    for level, label in PAIRED_MILESTONES:
+        ratio = base[level] / conf[level]
+        both = ~base[f"censored_{level}"] & ~conf[f"censored_{level}"]
+        only_base = base[f"censored_{level}"] & ~conf[f"censored_{level}"]
+        only_conf = ~base[f"censored_{level}"] & conf[f"censored_{level}"]
+        logs = np.log(ratio[both].to_numpy())
+        if len(logs) == 0:
+            continue
+        means = np.exp(rng.choice(logs, (resamples, len(logs))).mean(axis=1))
+        best = ratio[both].idxmax()
+        rows.append({
+            "configuration": config.name, "milestone": label, "instances": int(both.sum()),
+            "speedup": float(np.exp(logs.mean())),
+            "ci_low": float(np.percentile(means, 2.5)), "ci_high": float(np.percentile(means, 97.5)),
+            "faster": int((ratio[both] > 1).sum()), "slower": int((ratio[both] < 1).sum()),
+            "median": float(ratio[both].median()),
+            "up_to": float(ratio[best]), "up_to_instance": best,
+            "at_least": float(np.exp(np.log(ratio[both | only_base].to_numpy()).mean())),
+            "censored_baseline": int(only_base.sum()), "excluded_config": int(only_conf.sum()),
+        })
+        per_instance.append(pd.DataFrame({
+            "configuration": config.name, "milestone": label, "instance": shared, "template": base["template"],
+            "baseline_ms": base[level], "configuration_ms": conf[level], "speedup": ratio,
+            "kind": np.select([both, only_base, only_conf], ["exact", "lower bound", "upper bound"], "censored"),
+        }))
+    return pd.DataFrame(rows), pd.concat(per_instance, ignore_index=True)
+
+
+LEVELS = np.linspace(0.0, 1.0, 401)  # shares of the answer; 0 stands for the first result
+
+
+def _level_times(arrivals: list[float], reference_rows: int) -> np.ndarray:
+    """When one execution reached each of LEVELS (ms), NaN where it never did."""
+    needed = np.maximum(1, np.ceil(LEVELS * reference_rows - 1e-9)).astype(int)
+    times = np.full(len(LEVELS), np.nan)
+    reached = needed <= len(arrivals)
+    times[reached] = np.asarray(arrivals, float)[needed[reached] - 1]
+    return times
+
+
+def workload_arrival(config: Configuration, scale_ms: pd.Series, timeout_ms: float) -> tuple[np.ndarray, np.ndarray]:
+    """The workload's arrival curve, aggregated along time: per level of LEVELS, the geometric mean over
+    instances of the normalized time to that level. Returns (that curve, one curve per repetition).
+
+    Per instance, the time to a level is the geometric mean over repetitions, divided by `scale_ms`
+    (the baseline's geometric-mean total time for that instance). Unlike the median over instances
+    of the share delivered at each time, the horizontal gap between two of these curves is a paired
+    speedup: at every level, baseline curve / configuration curve = the geometric mean over instances
+    of each instance's baseline time / configuration time, as the scale cancels out. A level an
+    execution never reached counts at `timeout_ms`, a lower bound.
+    """
+    per_instance, per_repetition = [], {}
+    for instance, runs in config.executions.groupby("instance", sort=False):
+        reference = int(runs["reference_rows"].iloc[0])
+        if reference <= 0 or instance not in scale_ms.index:
+            continue
+        times = np.vstack([_level_times(a, reference) for a in runs["arrivals"]])
+        times = np.log(np.maximum(np.where(np.isnan(times), timeout_ms, times), 1.0) / scale_ms[instance])
+        per_instance.append(times.mean(axis=0))
+        for k, row in enumerate(times):
+            per_repetition.setdefault(k, []).append(row)
+    complete = [k for k, rows in per_repetition.items() if len(rows) == len(per_instance)]
+    return (np.exp(np.mean(per_instance, axis=0)),
+            np.vstack([np.exp(np.mean(per_repetition[k], axis=0)) for k in sorted(complete)]))
+
+
+def level_curve_on_grid(times: np.ndarray) -> np.ndarray:
+    """A curve of time per level as the share delivered at every point of GRID (0 before the first result)."""
+    reached = np.searchsorted(times, GRID, side="right")  # levels whose time is at or before each point
+    return np.where(reached > 0, LEVELS[np.maximum(reached - 1, 0)], 0.0)
+
+
+def baseline_scale(baseline: Configuration) -> pd.Series:
+    """The baseline's total time per instance: the geometric mean over its repetitions (ms)."""
+    return baseline.executions.groupby("instance")["time_ms"].apply(lambda t: float(np.exp(np.log(t).mean())))
+
+
+def plot_speedups(per_instance: pd.DataFrame, summary: pd.DataFrame, out: Path, baseline: str, config: str) -> None:
+    """Per-instance speedups against the baseline, sorted, one line per milestone (log scale).
+
+    Paired by construction: every point is one instance against itself. Shows where the gain is,
+    how many instances get slower, and the geometric mean the text quotes.
+    """
+    shown = [("first result", "#1449c2", "solid"), ("half the answer", "#6d97df", (0, (4.5, 1.6))),
+             ("whole answer", "#2b2b2b", (0, (1.2, 1.4)))]
+    with plt.rc_context(_headline_rc()):
+        fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.15))
+        ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
+        ax.set_axisbelow(True)
+        ax.axhline(1.0, color=HEADLINE_INK, linewidth=0.7, zorder=3)
+        values = []
+        for label, color, dash in shown:
+            rows = per_instance[(per_instance["configuration"] == config) & (per_instance["milestone"] == label)
+                                & (per_instance["kind"] == "exact")]
+            if rows.empty:
+                continue
+            speedups = np.sort(rows["speedup"].to_numpy())[::-1]
+            values.append(speedups)
+            x = (np.arange(len(speedups)) + 0.5) / len(speedups)
+            mean = summary.loc[(summary["configuration"] == config) & (summary["milestone"] == label), "speedup"].iloc[0]
+            ax.step(x, speedups, where="mid", color=color, linestyle=dash, linewidth=1.4,
+                    label=f"{label}: {mean:.2f}× (geo. mean)")
+        top = max(float(v.max()) for v in values)
+        bottom = min(float(v.min()) for v in values)
+        ax.set_yscale("log")
+        ax.set_ylim(min(0.5, bottom / 1.15), max(2.0, top * 1.15))
+        ax.set_xlim(0, 1)
+        ticks = [t for t in (0.25, 0.5, 1, 2, 4, 8, 16, 32) if ax.get_ylim()[0] <= t <= ax.get_ylim()[1]]
+        ax.yaxis.set_major_locator(FixedLocator(ticks))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}×"))
+        ax.yaxis.set_minor_formatter(NullFormatter())
+        ax.xaxis.set_major_locator(FixedLocator([0, 0.25, 0.5, 0.75, 1.0]))
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v * 100:g}%"))
+        ax.set_xlabel("Query instances, by speedup", labelpad=3)
+        ax.set_ylabel(f"Sooner than {baseline}", labelpad=3)
+        legend = ax.legend(loc="lower left", bbox_to_anchor=(-0.02, 1.02), frameon=False, ncol=1,
+                           handlelength=2.8, labelspacing=0.3, borderaxespad=0.0)
+        legend.set_title(f"{config}, per instance", prop={"weight": "semibold", "size": 7})
+        legend._legend_box.align = "left"
+        fig.tight_layout(pad=0.25)
+        _save(fig, out)
+
+
 # ---- Paper style -------------------------------------------------------------------------------
 # Sized and set for the ACM two-column layout VLDB and SIGMOD use (sigconf): 3.33 in column,
 # 7.0 in text width, Libertine-family serif at the caption's size. Fonts are embedded as
@@ -424,7 +612,8 @@ def _headline_rc() -> dict:
 
 def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame], out: Path, baseline: str,
                   per_repetition: dict[str, np.ndarray] | None = None, hero: str = HERO,
-                  line: str = "instances") -> None:
+                  line: str = "instances", gains: dict[float, float] | None = None,
+                  xlabel: str | None = None, lower_bounds: frozenset = frozenset()) -> None:
     """The paper's lead figure: linear time up to the baseline's end, repetition bands, gains annotated.
 
     `line="instances"` draws the median over instances of each instance's median over repetitions;
@@ -432,15 +621,30 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
     `line="repetitions"` (needs `per_repetition`) the line is the median of the per-repetition
     curves the band spans, so it always lies inside it, and each band runs until its slowest
     repetition completes rather than until the line does.
+
+    `gains` (level -> paired speedup, see `paired_speedups`) labels each level with the paired
+    geometric mean instead of the ratio of the curves' crossings, which is no speedup; the arrows
+    are then left out, as their length would show the crossings' ratio.
+
+    `line="workload"` draws `workload_arrival`'s curves, aggregated along time (`curves` and
+    `per_repetition` then hold them on GRID, one row per configuration and per repetition): their
+    horizontal gaps are the paired speedups, so `gains` keeps the arrows, and the time axis ends
+    shortly after the last curve. Levels in `lower_bounds` are labelled "≥": the baseline did not
+    reach them in some executions, which count at the timeout.
     """
-    if line == "repetitions":
+    if line == "workload":
+        medians = {c.name: pd.Series(curves[c.name], index=GRID) for c in configs}
+    elif line == "repetitions":
         medians = {c.name: pd.Series(np.median(per_repetition[c.name], axis=0), index=GRID) for c in configs}
     elif line == "instances":
         medians = {c.name: curves[c.name].median(axis=1) for c in configs}
     else:
-        raise ValueError(f"unknown line {line!r}: 'instances' or 'repetitions'")
+        raise ValueError(f"unknown line {line!r}: 'instances', 'repetitions' or 'workload'")
     done = all(np.isclose(m[GRID <= 1].iloc[-1], m.iloc[-1]) for m in medians.values())
     right = 1.0 if done else 1.25
+    if line == "workload":  # up to just past where the last curve has the whole answer
+        last = max(crossing(GRID, m.to_numpy(), 1.0) for m in medians.values())
+        right = max(0.5, math.ceil(last * 1.05 / 0.25) * 0.25) if not math.isnan(last) else 1.25
     order = [baseline] + [c.name for c in sorted(configs, key=lambda c: c.slot) if c.name not in (baseline, hero)] \
         + ([hero] if hero in medians and hero != baseline else [])
 
@@ -456,7 +660,7 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
             shown = GRID <= (end if end <= right else GRID[-1])
             if per_repetition is not None:
                 reps = per_repetition[name]
-                if line == "repetitions":  # until the slowest repetition has the whole answer
+                if line in ("repetitions", "workload"):  # until the slowest repetition has the whole answer
                     band_end = crossing(GRID, reps.min(axis=0), 1.0)
                     spanned = GRID <= (band_end if band_end <= right else GRID[-1])
                 else:
@@ -487,11 +691,24 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
             for level, words in ((0.1, "to the first 10%"), (0.5, "to half the answer"), (1.0, "to the whole answer")):
                 slow = crossing(GRID, medians[baseline].to_numpy(), level)
                 fast = crossing(GRID, medians[hero].to_numpy(), level)
-                if not (fast < slow):
-                    continue
-                ax.annotate("", xy=(fast, level), xytext=(slow, level), zorder=6,
-                            arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18",
-                                            color=HEADLINE_INK, linewidth=0.7, shrinkA=1.5, shrinkB=1.5))
+                if gains is not None:
+                    if level not in gains or math.isnan(fast) or math.isnan(slow):
+                        continue
+                    gain = gains[level]
+                    bound = "≥" if level in lower_bounds else ""
+                    gain_text = f"{bound}{gain:.2f}× sooner" if gain >= 1 else f"{1 / gain:.2f}× later"
+                    if line == "workload" and fast < slow:  # the gap is the gain here, so it may be drawn
+                        ax.annotate("", xy=(fast, level), xytext=(slow, level), zorder=6,
+                                    arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18",
+                                                    color=HEADLINE_INK, linewidth=0.7, shrinkA=1.5, shrinkB=1.5))
+                    fast, slow = min(fast, slow), max(fast, slow)
+                else:
+                    if not (fast < slow):
+                        continue
+                    gain_text = f"{slow / fast:.1f}× sooner"
+                    ax.annotate("", xy=(fast, level), xytext=(slow, level), zorder=6,
+                                arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18",
+                                                color=HEADLINE_INK, linewidth=0.7, shrinkA=1.5, shrinkB=1.5))
                 # Above the arrow, except near the top, where there is no room before the legend
                 below = level > 0.85
                 va, words_y, gain_y = ("top", level - 0.1, level - 0.035) if below else \
@@ -500,7 +717,7 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
                 for x, ha in (((fast + slow) / 2, "center"), (fast - 0.02, "right"), (slow + 0.02, "left")):
                     texts = [ax.text(x, words_y, words, ha=ha, va=va, fontsize=6, color=HEADLINE_MUTED,
                                      zorder=6, path_effects=halo),
-                             ax.text(x, gain_y, f"{slow / fast:.1f}× sooner", ha=ha, va=va, fontsize=7,
+                             ax.text(x, gain_y, gain_text, ha=ha, va=va, fontsize=7,
                                      fontweight="semibold", color=HEADLINE_INK, zorder=6, path_effects=halo)]
                     box = Bbox.union([t.get_window_extent(renderer) for t in texts]).transformed(ax.transData.inverted())
                     hits = int(((points[:, 0] >= box.x0) & (points[:, 0] <= box.x1) &
@@ -520,12 +737,12 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
 
         ax.set_xlim(0, right)
         ax.set_ylim(0, 1.0)
-        ax.xaxis.set_major_locator(FixedLocator([t for t in (0, 0.25, 0.5, 0.75, 1.0, 1.25) if t <= right]))
+        ax.xaxis.set_major_locator(FixedLocator(list(np.arange(0, right + 1e-9, 0.25 if right <= 1.25 else 0.5))))
         ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: "0" if v == 0 else f"{v:g}×"))
         ax.yaxis.set_major_locator(FixedLocator([0, 0.25, 0.5, 0.75, 1.0]))
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v * 100:g}%"))
         ax.tick_params(axis="y", pad=2)
-        ax.set_xlabel(f"Time, relative to {baseline}'s total time", labelpad=3)
+        ax.set_xlabel(xlabel or f"Time, relative to {baseline}'s total time", labelpad=3)
         ax.set_ylabel("Answer delivered", labelpad=3)
         handles, labels = ax.get_legend_handles_labels()
         ranked = sorted(zip(handles, labels), key=lambda hl: order[::-1].index(hl[1]))

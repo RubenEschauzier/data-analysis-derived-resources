@@ -101,6 +101,33 @@ line is the median of the per-repetition curves, so it always lies inside the ba
 has the whole answer instead of being cut where the line gets there. `summary.csv` and the
 `arrival*` figures still use the per-instance median line.
 
+**Paired speedups (2026-12-02).** The gains to quote are in `paired.csv`: per instance, the
+geometric mean over repetitions of the time to the first result, the first 10%, half and the
+whole answer, and to the end of the query; speedup = baseline / configuration per instance;
+then the geometric mean over instances, with a 95% bootstrap interval over instances, how many
+got faster, the median and the largest ("up to"). Instances only the baseline did not reach
+(timeouts) are counted at the timeout in `at_least`, a lower bound. `speedups.pdf` shows the
+hero's per-instance speedups, sorted. `headline.pdf` and `headline-updated.pdf` are labelled
+with these paired gains and have no arrows; `headline-crossings.pdf` keeps the old labels.
+*Why:* the old labels were the ratio of where the two median curves reach a level. That is the
+median over instances of the time to the level, per configuration, so the ratio compares the
+middle instance of one configuration with the middle instance of another. When a configuration
+speeds up part of the workload, its times split into an early and a late group and the ratio
+jumps to the gap between them once the middle instance changes group: FedShop, final
+configuration against pattern-only, read 2.4× to the first 10%, while paired it is 1.35×
+(about 3× on the 25 instances it speeds up, 0.96× on the other 53).
+
+**`headline-workload.pdf` (2026-12-02)** keeps a workload arrival curve whose gaps are these
+paired speedups. It aggregates along time instead of along the share: for every level of the
+answer (the first result, then 0.25% steps to the whole answer), the geometric mean over
+instances of the time to that level, each instance's time being the geometric mean over its
+repetitions divided by the baseline's geometric-mean total time for that instance. As the
+baseline's time cancels out per instance, the horizontal gap between two curves at a level is
+the geometric mean of the per-instance speedups, so the arrows have the length of the gain they
+are labelled with; the band is the lowest to highest of the per-repetition curves. Levels an
+execution never reached count at the timeout (`--timeout-ms`), and a gain is labelled "≥" when
+the baseline missed the level somewhere. The time axis ends just after the last curve.
+
 ## Adding an engine
 
 Drop another `data/query-results-raw-<engine>.json` in place and re-run. Engines

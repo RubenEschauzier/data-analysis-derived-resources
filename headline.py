@@ -20,6 +20,7 @@ import argparse
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
@@ -27,8 +28,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from analysis.correctness import to_markdown
 from analysis.headline import (HERO, Configuration, arrival_curves, baseline_times, cost_ratios, cost_summary,
                                fill_reference_rows, has_cpu, load_executions, plot_cost,
-                               milestone_times, plot_arrival, plot_headline, plot_milestones, repetition_curves,
-                               summarize)
+                               milestone_times, paired_speedups, plot_arrival, plot_headline, plot_milestones,
+                               plot_speedups, repetition_curves, summarize, LEVELS, baseline_scale,
+                               level_curve_on_grid, workload_arrival)
 
 DEFAULT_BASELINE = "traversal only, default join"
 DEFAULT_SCATTER = ["pattern-only", "final configuration"]
@@ -73,19 +75,41 @@ def main() -> None:
     baseline_ms = baseline_times(baseline.executions)
     curves = {c.name: arrival_curves(c, baseline_ms) for c in configs}
     plot_arrival(configs, curves, args.out_dir / "arrival", baseline_name)
-    plot_arrival(configs, curves, args.out_dir / "arrival-linear", baseline_name, scale="linear")
-    plot_arrival(configs, curves, args.out_dir / "arrival-linear-nobands", baseline_name, scale="linear", bands=None)
-    plot_arrival(configs, curves, args.out_dir / "arrival-linear-range95", baseline_name, scale="linear", bands="range95")
-    plot_arrival(configs, curves, args.out_dir / "arrival-linear-ci95", baseline_name, scale="linear", bands="ci95")
     per_repetition = {c.name: repetition_curves(c, baseline_ms) for c in configs}
-    plot_arrival(configs, curves, args.out_dir / "arrival-linear-repetitions", baseline_name, scale="linear",
-                 bands="repetitions", per_repetition=per_repetition)
     plot_arrival(configs, curves, args.out_dir / "arrival-repetitions", baseline_name,
                  bands="repetitions", per_repetition=per_repetition)
     hero = args.hero or (HERO if HERO in by_name else "derived full")
-    plot_headline(configs, curves, args.out_dir / "headline", baseline_name, per_repetition, hero=hero)
+    # The gains to quote: per instance against itself, geometric means over instances
+    paired = [paired_speedups(baseline, c, args.timeout_ms) for c in configs if c.name != baseline_name]
+    paired_summary = pd.concat([p[0] for p in paired], ignore_index=True)
+    paired_per_instance = pd.concat([p[1] for p in paired], ignore_index=True)
+    hero_rows = paired_summary[paired_summary["configuration"] == hero].set_index("milestone")["speedup"]
+    gains = {level: hero_rows[label] for level, label in ((0.1, "first 10%"), (0.5, "half the answer"),
+                                                          (1.0, "whole answer")) if label in hero_rows}
+    plot_headline(configs, curves, args.out_dir / "headline", baseline_name, per_repetition, hero=hero, gains=gains)
     plot_headline(configs, curves, args.out_dir / "headline-updated", baseline_name, per_repetition, hero=hero,
-                  line="repetitions")
+                  line="repetitions", gains=gains)
+    plot_headline(configs, curves, args.out_dir / "headline-crossings", baseline_name, per_repetition, hero=hero)
+    # The workload's arrival curve aggregated along time: its horizontal gaps are the paired speedups
+    scale = baseline_scale(baseline)
+    workload = {c.name: workload_arrival(c, scale, args.timeout_ms) for c in configs}
+    if hero != baseline_name:
+        at = {level: int(np.argmin(np.abs(LEVELS - level))) for level in (0.1, 0.5, 1.0)}
+        workload_gains = {level: workload[baseline_name][0][i] / workload[hero][0][i] for level, i in at.items()}
+        plot_headline(configs, {n: level_curve_on_grid(w[0]) for n, w in workload.items()},
+                      args.out_dir / "headline-workload", baseline_name,
+                      {n: np.vstack([level_curve_on_grid(r) for r in w[1]]) for n, w in workload.items()},
+                      hero=hero, line="workload", gains=workload_gains,
+                      xlabel=f"Time, relative to {baseline_name}'s total time (geometric mean)",
+                      lower_bounds=frozenset(level for level, label in ((0.1, "first 10%"), (0.5, "half the answer"),
+                                                                         (1.0, "whole answer"))
+                                             if (paired_summary.loc[(paired_summary["configuration"] == hero)
+                                                                    & (paired_summary["milestone"] == label),
+                                                                    "censored_baseline"] > 0).any()))
+        pd.DataFrame({"level": LEVELS, **{f"{n}": w[0] for n, w in workload.items()}}).to_csv(
+            args.out_dir / "workload-arrival.csv", index=False)
+    if hero != baseline_name:
+        plot_speedups(paired_per_instance, paired_summary, args.out_dir / "speedups", baseline_name, hero)
     summary = summarize(configs, curves)
 
     times = {c.name: milestone_times(c) for c in configs}
@@ -98,6 +122,8 @@ def main() -> None:
     pd.concat(times, names=["configuration"]).to_csv(args.out_dir / "milestone-times.csv")
     summary.to_csv(args.out_dir / "summary.csv", index=False)
     ratios.to_csv(args.out_dir / "milestone-ratios.csv", index=False)
+    paired_summary.to_csv(args.out_dir / "paired.csv", index=False)
+    paired_per_instance.to_csv(args.out_dir / "paired-per-instance.csv", index=False)
 
     cost_report = []
     if all(has_cpu(c) for c in configs):
@@ -130,7 +156,17 @@ def main() -> None:
         f"{baseline_name} (median over {replications} replications, log scales). Points below the diagonal are "
         "faster than " + baseline_name + "; hollow points on the top edge did not reach the milestone in most "
         "replications.", ""]
-    report = [f"# {title}", "", *captions,
+    paired_report = [
+        f"## Paired speedups against {baseline_name}", "",
+        f"The gains to quote. Per instance, the geometric mean over repetitions of the time to each milestone; "
+        f"speedup = {baseline_name}'s time / the configuration's; then the geometric mean over the instances "
+        "where both reached the milestone in every repetition, with a 95% bootstrap interval over instances. "
+        f"`at_least` also counts the instances only {baseline_name} did not reach (at the timeout, so a lower "
+        "bound); `excluded_config` are instances only the configuration did not reach, in neither number. "
+        "`headline.pdf` and `headline-updated.pdf` are labelled with these; `headline-crossings.pdf` keeps the "
+        "ratio of where the median curves cross each level, which is not a speedup (see the README).", "",
+        to_markdown(paired_summary.round(3)), ""]
+    report = [f"# {title}", "", *captions, *paired_report,
               "## Median normalized arrival curve", "",
               f"Times are fractions of {baseline_name}'s time for the same instance; `area` is the mean share "
               "delivered over log-time from 0.01x up to that time.", "", to_markdown(summary.round(3)), "",
