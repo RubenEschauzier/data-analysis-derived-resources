@@ -91,6 +91,16 @@ E=data-<name>/extracted/query-results-raw
 Configuration names are fixed (they set the colours): traversal only, default join;
 traversal only; pattern-only; derived full; final configuration.
 
+`headline-updated.pdf` (added 2026-12-02) is the lead figure with line and band made from
+the same curves. In `headline.pdf` the line is the median over instances of per-instance
+medians, while the band spans the per-repetition curves (the median over instances within
+each repetition); medians do not commute, so the line could leave its own band (pattern-only
+at FedShop ×0.5 pods: 15 of 600 points, by up to 4.8 points). In `headline-updated.pdf` the
+line is the median of the per-repetition curves, so it always lies inside the band, the
+"× sooner" gains are read off that line, and each band runs until its slowest repetition
+has the whole answer instead of being cut where the line gets there. `summary.csv` and the
+`arrival*` figures still use the per-instance median line.
+
 ## Adding an engine
 
 Drop another `data/query-results-raw-<engine>.json` in place and re-run. Engines

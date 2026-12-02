@@ -423,9 +423,22 @@ def _headline_rc() -> dict:
 
 
 def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame], out: Path, baseline: str,
-                  per_repetition: dict[str, np.ndarray] | None = None, hero: str = HERO) -> None:
-    """The paper's lead figure: linear time up to the baseline's end, repetition bands, gains annotated."""
-    medians = {c.name: curves[c.name].median(axis=1) for c in configs}
+                  per_repetition: dict[str, np.ndarray] | None = None, hero: str = HERO,
+                  line: str = "instances") -> None:
+    """The paper's lead figure: linear time up to the baseline's end, repetition bands, gains annotated.
+
+    `line="instances"` draws the median over instances of each instance's median over repetitions;
+    that is not the statistic the band is built from, so the line can leave its band. With
+    `line="repetitions"` (needs `per_repetition`) the line is the median of the per-repetition
+    curves the band spans, so it always lies inside it, and each band runs until its slowest
+    repetition completes rather than until the line does.
+    """
+    if line == "repetitions":
+        medians = {c.name: pd.Series(np.median(per_repetition[c.name], axis=0), index=GRID) for c in configs}
+    elif line == "instances":
+        medians = {c.name: curves[c.name].median(axis=1) for c in configs}
+    else:
+        raise ValueError(f"unknown line {line!r}: 'instances' or 'repetitions'")
     done = all(np.isclose(m[GRID <= 1].iloc[-1], m.iloc[-1]) for m in medians.values())
     right = 1.0 if done else 1.25
     order = [baseline] + [c.name for c in sorted(configs, key=lambda c: c.slot) if c.name not in (baseline, hero)] \
@@ -443,7 +456,12 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
             shown = GRID <= (end if end <= right else GRID[-1])
             if per_repetition is not None:
                 reps = per_repetition[name]
-                ax.fill_between(GRID[shown], reps.min(axis=0)[shown], reps.max(axis=0)[shown], color=color,
+                if line == "repetitions":  # until the slowest repetition has the whole answer
+                    band_end = crossing(GRID, reps.min(axis=0), 1.0)
+                    spanned = GRID <= (band_end if band_end <= right else GRID[-1])
+                else:
+                    spanned = shown
+                ax.fill_between(GRID[spanned], reps.min(axis=0)[spanned], reps.max(axis=0)[spanned], color=color,
                                 alpha=0.22 if name == hero else 0.14, linewidth=0, zorder=2)
             ax.plot(GRID[shown], medians[name][shown], color=color, linestyle=dash, linewidth=width,
                     zorder=4 if name == hero else 3, label=name)

@@ -84,6 +84,8 @@ def main() -> None:
                  bands="repetitions", per_repetition=per_repetition)
     hero = args.hero or (HERO if HERO in by_name else "derived full")
     plot_headline(configs, curves, args.out_dir / "headline", baseline_name, per_repetition, hero=hero)
+    plot_headline(configs, curves, args.out_dir / "headline-updated", baseline_name, per_repetition, hero=hero,
+                  line="repetitions")
     summary = summarize(configs, curves)
 
     times = {c.name: milestone_times(c) for c in configs}
