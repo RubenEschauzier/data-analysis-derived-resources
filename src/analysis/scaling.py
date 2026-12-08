@@ -104,19 +104,6 @@ def template_ratios(classified: pd.DataFrame, threshold: float = THRESHOLD) -> p
     return pd.DataFrame(rows)
 
 
-def _label_line_ends(ax, ends: list[tuple[str, float, float]], gap: float = 1.045) -> None:
-    """Name lines at their right ends, spreading the names so neighbours are at least `gap` apart on a log y-axis.
-
-    @param ends  Per line its name and its last point (x, y).
-    """
-    placed = []
-    for name, x, y in sorted(ends, key=lambda end: end[2]):
-        placed.append((name, x, max(y, placed[-1][2] * gap) if placed else y))
-    for name, x, y in placed:
-        ax.annotate(name, (x, y), xytext=(6, 0), textcoords="offset points", va="center", fontsize=6.5,
-                    color=HEADLINE_MUTED)
-
-
 def _point_axis(ax, values: list[float], label: str) -> None:
     """A log x-axis ticked at the sweep's points."""
     ax.set_xscale("log", base=2)
@@ -147,22 +134,17 @@ def plot_scaling(speedups: pd.DataFrame, out: Path, baseline: str, hero: str, va
     values = sorted(shown["point"].unique())
     with plt.rc_context(headline_rc()):
         fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.1))
-        ax.axhline(1, color=HEADLINE_MUTED, linewidth=0.6, zorder=1)
-        ends = []
         for offset, milestone in zip((0.93, 1.0, 1.075), SCALING_MILESTONES):
             frame = shown[shown["milestone"] == milestone]
             color, dash = MILESTONE_STYLE[milestone]
             x = frame["point"] * offset
             ax.vlines(x, frame["ci_low"], frame["ci_high"], color=color, linewidth=0.9, alpha=0.8, zorder=2)
             ax.plot(x, frame["speedup"], color=color, linestyle=dash, linewidth=1.5, marker="o", markersize=3,
-                    zorder=3)
-            ends.append((milestone, x.iloc[-1] * 1.075 / offset, frame["speedup"].iloc[-1]))
-        _label_line_ends(ax, ends)
+                    zorder=3, label=milestone)
         _ratio_y_axis(ax, min(0.95, shown["ci_low"].min() / 1.05), shown["ci_high"].max() * 1.05)
         _point_axis(ax, values, variable)
-        ax.set_xlim(values[0] / 1.35, values[-1] * 3.6)  # room for the line names
         ax.set_ylabel(f"Speedup over {baseline}", labelpad=3)
-        ax.set_title(f"{hero}, paired, 95% CI", loc="left", fontsize=7, pad=3, color=HEADLINE_MUTED)
+        ax.legend(loc="upper left", frameon=False, handlelength=2.6, borderaxespad=0.2, labelspacing=0.35)
         ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
         ax.set_axisbelow(True)
         ax.spines["left"].set_visible(True)
