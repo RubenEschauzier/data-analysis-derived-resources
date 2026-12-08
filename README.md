@@ -14,12 +14,36 @@
   files (and has longer paths, where shape may matter more than on FedShop).
 - A website with the full analysis, next to the paper: per template and per instance views (arrival curves,
   classes, structure, load), filterable by configuration and benchmark. The paper keeps the condensed figures.
+- Add this (or something like this) to results:
+B4b shows that binding a trickling seed is not uniformly bad: at σ ≥ 1 it is 2–9× faster than sending the composite whole, at σ = 0.1 about 2.5× slower. Our rule never binds trickling seeds, which is the right choice on our workloads, where the stars have σ ≈ 0.1–0.6 and only 1–2% of the star is touched. Deciding when a trickling seed should be bound, for example from an estimate of σ, is future work.
+
+
 
 Compares SPARQL query-execution runs from two or more engine configurations over
 the same set of query templates: does each configuration return the *same
 answers*, and how fast does it get there?
 
-## Layout
+## Where things are
+
+```
+experiments/                       local only (ignored by git): one folder per experiment
+  <experiment>/                      fedshop-full, fedshop-pod-size, fedshop-n-pods, fedshop-micro, solidbench
+    data/<date>/                       the run's raw output, as downloaded from the VM
+    output/<date>/                     what the analysis scripts wrote for that run
+    superseded/{data,output}/<date>/   runs that a later one replaced, kept for reference
+archive/
+  output-data-old/                 tracked: the outputs and data of the first analysis versions (v3-v5)
+  in-progress-<date>*/             partial downloads of runs that were still going (ignored by git)
+src/analysis/, *.py                the analysis code; every script takes its input and --out-dir as arguments
+notes/                             investigation notes and their scripts
+```
+
+The folder of a run is named by the date its run started. A new run of an experiment goes to
+`experiments/<experiment>/data/<date>/`; the run it replaces moves to `superseded/` (move it, do not delete it).
+Example: `.venv/bin/python headline.py --out-dir experiments/fedshop-full/output/2026-12-04/headline-vs-pattern-only ...
+--config "pattern-only=experiments/fedshop-full/data/2026-12-04/combination_1/query-executions.csv"`.
+
+## Layout of the code and the first analysis
 
 ```
 data/                              raw benchmark output, one file per engine
@@ -101,7 +125,9 @@ raw JSON counts the engine as client and CSS plus the known and discovered SPARQ
 against the baseline) separate the servers' average load, server CPU seconds / execution time in cores, from
 their total work, server CPU seconds: a configuration that ends sooner can do less work at a higher load.
 `load.csv` also has the peak load (each server component's highest 50 ms sample, summed); it is left out of
-the figures as the components hit their two-core limit in nearly every run. It reads FedShop's `query-executions.csv` and SolidBench's raw JSON; SolidBench
+the figures as the components hit their two-core limit in nearly every run. It reads FedShop's `query-executions.csv` or `query-results-raw.json` and SolidBench's raw JSON. **Give
+FedShop's `query-results-raw.json` to get the CPU, cost and load figures** (2026-12-08): the CSV has the same arrival
+times and gives identical speedups, but no `server_cpu_ms`/`client_cpu_ms`, so the CPU figures are left out. SolidBench
 has no reference answer, so there the row count most configurations agree on is used.
 
 ```bash
@@ -215,9 +241,87 @@ q08 instances end within the timeout with 3-7 of 16-18 reference rows in both co
 `scaling-templates.pdf`: per template its geometric mean rate ratio along the sweep, coloured by its
 class at `--reference-point`.
 
-    python scaling.py --sweep data-fedshop-pod-size-2026-12-05/raw --variable "Pod size" \
+    python scaling.py --sweep experiments/fedshop-pod-size/data/2026-12-04 --variable "Pod size" \
         --config "pattern-only=1" --config "derived full=2" --baseline pattern-only --hero "derived full" \
-        --out-dir output-fedshop-pod-size-2026-12-05/scaling
+        --out-dir experiments/fedshop-pod-size/output/2026-12-04/scaling
+
+A sweep of shares (the fraction of publishers with an endpoint, 0 to 1) takes `--share-axis` (2026-12-08): a linear
+x axis in percent that includes 0, instead of the log axis in × that pod size and number of pods use. *Why:* the
+log axis dropped the point at 0 (matplotlib ignores a non-positive limit) and labelled shares as "0.25×".
+
+### Changes of 2026-12-08
+
+* `scaling.py`: `--config "NAME=COMBINATION@POINT"` takes a configuration from one point and uses it at every point,
+  and `--lower-bound` plots the lower-bound speedup (`at_least`: instances only the baseline never completes count at
+  the timeout) with a 95% bootstrap interval (`at_least_low`/`at_least_high`, new in `paired_speedups`). The
+  endpoint-fraction axis now has `scaling-vs-traversal-only/` and `scaling-vs-default/` next to `scaling/` (against
+  pattern-only), with traversal only and default from fraction 0 (combinations 3 and 4, run only there):
+
+      python scaling.py --sweep experiments/fedshop-endpoint-fraction/data/2026-12-04-partial \
+          --variable "Endpoint fraction" --share-axis --reference-point 0.75 \
+          --config "traversal only=3@0" --config "final configuration=2" --baseline "traversal only" \
+          --hero "final configuration" --out-dir experiments/fedshop-endpoint-fraction/output/2026-12-04-partial/scaling-vs-traversal-only
+      # default: --config "default=4@0" --baseline default --lower-bound, out-dir .../scaling-vs-default
+
+  *Why:* the axis needs the traversal baselines, not only pattern-only. Running them once is valid: the data and
+  queries are the same at every fraction (the vary script's fingerprint), and neither configuration sends a SPARQL
+  request to a publisher's endpoint (`discoveredSparql` is 0 in every execution at fraction 0 and in fedshop-full;
+  their SPARQL goes to the known endpoints only). Against default the lower bound is the number to read: default
+  never completes 58 of the 78 instances, so the speedup over the 20 it completes (1.2-1.3× to the whole answer)
+  leaves out where the gain is; the lower bound is 4.1× at fraction 0 rising to 7.0× at 0.75. Against traversal
+  only every instance completes in both: 0.96× at fraction 0 rising to 1.63× at 0.75 (whole answer). Fraction 1 is
+  still running; regenerate with it and `--reference-point 1` once downloaded.
+
+* `headline.py`: when every instance has a configuration that times out (the `hard` split against the default join,
+  where traversal only never finishes them), the CPU figures are left out for that group instead of failing
+  (`NoUntimedInstances`). `plot_cost` no longer fails when a geometric mean lies just outside the range of the
+  per-repetition values (medians do not commute): the bar is then drawn with length 0 on that side.
+* `micro.py`: B4b and B4c have one row of panels per σ (their points differ in σ as well as in the knob on the x axis;
+  before, all σ were drawn as one zigzag line); B2 shows σ up to 8; thousands on the x axis are written 1k, 20k;
+  `_save` is now `save_figure` (renamed in `analysis.headline`).
+* Pod-size and number-of-pods figures name the second configuration "final configuration" (combination 2 is
+  `derived-extended-bound`); the earlier figures called it "derived full".
+* Structure figures (`structure.py`, as in the section above) for more than the FedShop-full pair of baselines:
+  `structure-vs-default` (final configuration against traversal only with the default join, its own figure because
+  three panels overlap their axis labels), `structure-derived-full` (hero derived full against traversal only and
+  pattern-only), and `structure-x<point>` per point of pod-size, number-of-pods and the endpoint-fraction axis
+  (final configuration against pattern-only). Each has the access pattern (`structure.pdf`), the shape
+  (`structure-shapes.pdf`) and the per-template (`structure-templates.pdf`) figure. Reason: only one structure run
+  existed, so how the gain depends on the kind of query could not be compared across baselines or scale.
+* SolidBench `structure/` has the shape figure only (`structure-shapes.pdf`, 15 templates: discover 1-8, short 1-7;
+  the complex templates were not run and do not parse). The access-pattern figures were deleted: SolidBench templates
+  hold no seed IRI (the pod is supplied as the source), so the parser labels every template class enumeration or
+  backlinks, which is an artefact. The snowflake group is one template (short-3, 57× over traversal only).
+* `headline.py`: new `requests.pdf` (HTTP requests per instance against the baseline for every configuration, and the
+  hero's request ratio against its speedup to the whole answer) and `requests.csv`/`requests-per-instance.csv`, from the
+  `httpRequests` count of the raw JSON. `cost.pdf` now has three panels: the geometric means over the instances
+  where nothing times out (as before), over all instances (timed-out ones included, so speedups are lower bounds and CPU
+  is measured up to the timeout), and the hero per instance over all instances (filled: a timeout). Reason: the
+  untimed instances are the easy ones, so the CPU figure alone understated the saving (all instances: server CPU
+  0.33-0.38× of traversal only on FedShop-full). `cost-all.csv`, `cost-per-instance-all.csv` have the numbers.
+  Note: the request count falls 77% (geometric mean 0.23× for pattern-only) but it explains the time to the query's
+  end (correlation of the logs 0.93-0.94) much better than the time to the whole answer (Spearman 0.46-0.58): q06, q12 and q13 send
+  0.1× the requests and are not faster.
+* `micro.py`: B5 is one figure, `b5.pdf` (speedup to the whole answer over pattern-only against the number of pods,
+  columns the query series, rows σ, the link shapes pooled as a median with each shape a dot), instead of 8 figures
+  of 9 panels. Reason: fan-out, chain and tree gave the same times at every σ and pod count (derived full 1.5-20×
+  faster than pattern-only, more with more pods), so the shape panels said one thing nine times. The earlier figures
+  are in `experiments/fedshop-micro/output/2026-12-07/b5-by-shape/`. B3 and B4b: single-run noise (5 executions per
+  point) is the likely cause of zigzags at some points; they are not read as effects.
+* `micro.py`: two paper figures, each one column wide (VLDB two-column) with two panels side by side on a shared
+  log y axis, whole answer only (the per-milestone `b2-speedup` etc. have 9-12 panels each).
+  `micro-selectivity-locality.pdf`: (a) B2, derived full over pattern-only against σ, one line per query series;
+  (b) B3, derived full and derived full + extended blocks over pattern-only against the share of hops to another
+  pod, to the whole answer (solid) and to the first result (dotted): extended blocks give the first result 12-14×
+  sooner up to h = 0.75 but the whole answer only about 1.2× sooner, so the whole answer alone hides that gain. `micro-bound-composites.pdf`: (a) B4b, the bind-trickling arm over derived full against the number of seed
+  documents, one line per σ (the rule's arm is about 1 everywhere, so it is left out); (b) B4c, the rule's arm
+  (threshold 500) and the no-threshold arm over derived full against the seed's size, σ = 1 solid and 0.1 dashed. Speedup 1 is dashed, the faster/slower halves are tinted.
+  Panel explanations go in the caption. The spread of the executions is not drawn (tried as bands and as whiskers;
+  unreadable where lines lie close together): the slowest execution is within 1.4× of the fastest everywhere except
+  the no-threshold configuration in B4c, which has single executions up to 12× slower than its median at 1k-10k
+  values (see `b4c.csv`). Reason: the per-milestone figures were too large for the paper; a first
+  four-panel `micro-condensed.pdf` (2026-12-08) was replaced because the paper is two-column. Regenerate once the
+  nine new points (B2 constant and mixed at σ = 2, 4, 8; B4c σ = 0.1 at n = 250, 500, 50,000) are downloaded.
 
 ## Adding an engine
 

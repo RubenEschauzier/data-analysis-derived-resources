@@ -10,12 +10,14 @@ Per block it writes, into --out-dir:
 - `<block>-speedup.pdf/.png`: the same three milestones as speedups over the block's baseline arm (pattern-only, or
   derived full where the block has no pattern-only arm): the baseline's median time / the arm's median time;
 - `<block>.csv`: the numbers behind both, per point and arm.
-B5 has four query series (join, mixed, bound with 10 or 500 values) over three discovery shapes and three pod
-counts: one figure per series, with a panel per shape and pod count, for the first result and the whole answer.
+B5 (four query series over three link shapes and three pod counts) is one figure, `b5.pdf`: the speedup to the whole
+answer over pattern-only against the number of pods, a column per series and a row per σ; the link shapes (fan-out, chain,
+tree) do not differ, so each is a faint dot and the line is their median. The per-shape figures are in `b5-by-shape/`
+(from the earlier version of this script).
 `points.csv` lists every point with its parameters, answers and per-arm health.
 
-    .venv/bin/python micro.py --results data-fedshop-micro-final-2026-12-03/results \
-        --out-dir output-fedshop-micro-final-2026-12-03
+    .venv/bin/python micro.py --results experiments/fedshop-micro/data/2026-12-03/results \
+        --out-dir experiments/fedshop-micro/output/2026-12-03
 """
 from __future__ import annotations
 
@@ -34,7 +36,7 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from analysis.headline import GRIDLINE, INK, MUTED, PAPER_RC, TEXT_IN, _save, load_executions  # noqa: E402
+from analysis.headline import COLUMN_IN, GRIDLINE, INK, MUTED, PAPER_RC, TEXT_IN, load_executions, save_figure  # noqa: E402
 
 # Arms: the jbr experiment's `alg` values, their names in the paper, colour and marker. The colour follows the
 # arm in every figure (validated as a categorical palette; pattern-only is the dark neutral baseline).
@@ -55,10 +57,10 @@ BLOCKS = {
                xlog=False, rows=None),
     "b4a": dict(title="B4a: bound composites, values per seed", x="values", xlabel="values", xlog=True,
                 rows="sigma"),
-    "b4b": dict(title="B4b: seed documents (100 values, σ = 0.1)", x="seed_documents",
-                xlabel="seed documents", xlog=True, rows=None),
-    "b4c": dict(title="B4c: the whole-or-bound threshold (σ = 1)", x="values", xlabel="values", xlog=True,
-                rows=None),
+    "b4b": dict(title="B4b: seed documents (500 values)", x="seed_documents",
+                xlabel="seed documents", xlog=True, rows="sigma"),
+    "b4c": dict(title="B4c: the whole-or-bound threshold", x="values", xlabel="values", xlog=True,
+                rows="sigma"),
 }
 
 
@@ -177,10 +179,15 @@ def _label_ends(ax, ends: list[tuple[str, float, float]], gap_pt: float = 7.5) -
                     fontsize=6, color=INK, annotation_clip=False)
 
 
+def _tick_label(value: float) -> str:
+    """A tick label; thousands as 1k, 20k so that neighbours on a log axis do not run into each other."""
+    return f"{value / 1000:g}k" if value >= 1000 and value == int(value) else f"{value:g}"
+
+
 def _x_ticks(ax, values: np.ndarray, xlog: bool) -> None:
     values = sorted(set(values))
     ax.set_xticks(values)
-    ax.set_xticklabels([f"{v:g}" for v in values])
+    ax.set_xticklabels([_tick_label(v) for v in values])
     ax.minorticks_off() if xlog else None
 
 
@@ -212,7 +219,7 @@ def plot_block(summary: pd.DataFrame, block: str, spec: dict, arms: list[str], b
                     ax.axhline(1, color=MUTED, linewidth=0.8, linestyle=(0, (3, 2)))
                     _draw(ax, frame, spec["x"], f"{m}_speedup", [a for a in arms if a != baseline],
                           whiskers=False, label=(r == 0 and c == len(MILESTONES) - 1))
-                _x_ticks(ax, frame[spec["x"]].to_numpy(dtype=float), spec["xlog"])
+                _x_ticks(ax, summary[spec["x"]].to_numpy(dtype=float), spec["xlog"])
                 if r == 0:
                     ax.set_title(m_name, fontsize=8, color=INK)
                 if r == len(rows) - 1:
@@ -230,40 +237,173 @@ def plot_block(summary: pd.DataFrame, block: str, spec: dict, arms: list[str], b
         _legend(fig, arms if kind == "times" else [a for a in arms if a != baseline])
         fig.tight_layout()
         fig.suptitle(spec["title"], y=1.0 + 0.32 / fig.get_figheight(), fontsize=8.5, color=INK)
-        _save(fig, out / f"{block}-{kind}")
+        save_figure(fig, out / f"{block}-{kind}")
 
 
-def plot_b5(summary: pd.DataFrame, arms: list[str], out: Path) -> None:
-    """Per query series: a panel per discovery shape (rows) and pod count (columns), σ on the x axis."""
-    shapes = ["fan-out", "chain", "tree"]
+def plot_b5(summary: pd.DataFrame, arms: list[str], out: Path, baseline: str = "derived-pattern-only") -> None:
+    """One figure: the speedup to the whole answer over pattern-only against the number of pods.
+
+    Columns are the query series, rows σ. The three discovery shapes (fan-out, chain, tree) are not separated: they
+    do not differ (see README), so each shape is a faint dot and the line joins the median over the shapes.
+    """
+    series_list = sorted(summary["series"].dropna().unique())
+    sigmas = sorted(summary["sigma"].dropna().unique(), reverse=True)
     pods = sorted(summary["pods"].dropna().unique())
-    for series in sorted(summary["series"].dropna().unique()):
-        part = summary[summary["series"] == series]
-        series_arms = [a for a in arms if a in set(part["arm"])]
-        for m, m_name in (("first", "first result"), ("whole", "whole answer")):
-            fig, axes = plt.subplots(len(shapes), len(pods), figsize=(TEXT_IN, 1.6 * len(shapes) + 0.55),
-                                     squeeze=False, sharex=True, sharey=True)
-            for r, shape in enumerate(shapes):
-                for c, p in enumerate(pods):
-                    ax = axes[r][c]
-                    _style_axis(ax, xlog=True, ylog=True)
-                    frame = part[(part["shape"] == shape) & (part["pods"] == p)]
-                    shown = frame.assign(**{f"{m}_{s}": frame[f"{m}_{s}"] / 1000 for s in ("median", "min", "max")})
-                    _draw(ax, shown, "sigma", f"{m}_median", series_arms, whiskers=True,
-                          label=(r == 0 and c == len(pods) - 1))
-                    _x_ticks(ax, frame["sigma"].to_numpy(dtype=float), True)
-                    if r == 0:
-                        ax.set_title(f"{int(p)} pods", fontsize=8, color=INK)
-                    if r == len(shapes) - 1:
-                        ax.set_xlabel("selectivity σ")
-                    if c == 0:
-                        ax.set_ylabel(f"{shape}\ntime (s)")
-            _legend(fig, series_arms)
-            fig.tight_layout()
-            fig.suptitle(f"B5: discovery while querying, {series} series: time to the {m_name}",
-                         y=1.0 + 0.32 / fig.get_figheight(), fontsize=8.5, color=INK)
-            slug = series.replace(", ", "-").replace(" ", "-")
-            _save(fig, out / f"b5-{slug}-{m}")
+    shown = [a for a in arms if a != baseline]
+    fig, axes = plt.subplots(len(sigmas), len(series_list), figsize=(TEXT_IN, 1.45 * len(sigmas) + 0.6),
+                             squeeze=False, sharex=True, sharey=True)
+    for c, series in enumerate(series_list):
+        for r, sigma in enumerate(sigmas):
+            ax = axes[r][c]
+            _style_axis(ax, xlog=True, ylog=True)
+            ax.axhline(1, color=MUTED, linewidth=0.8, linestyle=(0, (3, 2)), zorder=1)
+            for arm in shown:
+                label, color, marker = ARMS[arm]
+                frame = summary[(summary["series"] == series) & (summary["sigma"] == sigma) & (summary["arm"] == arm)]
+                if frame.empty:
+                    continue
+                ax.scatter(frame["pods"], frame["whole_speedup"], s=7, color=color, alpha=0.35, linewidth=0, zorder=2)
+                med = frame.groupby("pods")["whole_speedup"].median()
+                ax.plot(med.index, med.values, color=color, marker=marker, markersize=3.5, linewidth=1.3,
+                        markeredgecolor="white", markeredgewidth=0.4, zorder=3)
+            ax.set_xticks(pods, [f"{int(p)}" for p in pods])
+            ax.xaxis.set_minor_formatter(NullFormatter())
+            if r == 0:
+                ax.set_title(series, fontsize=7.5, color=INK)
+            if r == len(sigmas) - 1:
+                ax.set_xlabel("pods")
+            if c == 0:
+                ax.set_ylabel(f"σ = {sigma:g}\nspeedup")
+    _legend(fig, shown)
+    fig.tight_layout()
+    fig.suptitle("B5: discovery while querying, speedup to the whole answer over pattern-only "
+                 "(line: median over the three link shapes, dots: each shape)",
+                 y=1.0 + 0.32 / fig.get_figheight(), fontsize=8, color=INK)
+    save_figure(fig, out / "b5")
+
+
+# Paper figures (VLDB two-column layout): one column-wide figure per pair of blocks, the two panels side by side
+# on a shared y axis, only the whole answer; what each panel shows is in the caption (README). The per-milestone
+# figures of plot_block stay for the appendix.
+GAIN_TINT, LOSS_TINT = "#257de0", "#e5533d"  # faint fills above / below speedup 1; marks keep their own colours
+SERIES_STYLE = {"constant": ("constant", "#257de0", "s"), "join": ("join", "#f47230", "^"),
+                "mixed": ("mixed", "#00b894", "D")}
+SIGMA_COLOURS = {4.0: "#6a4ce2", 2.0: "#257de0", 1.0: "#00b894", 0.1: "#f2a600"}
+SMALL = 5.5  # pt: legends, call-outs and margin words in the small paper figures
+
+
+def _line(ax, part: pd.DataFrame, x: str, colour: str, marker: str, label: str | None, style="-",
+          metric: str = "whole_speedup") -> None:
+    ax.plot(part[x], part[metric], color=colour, marker=marker, markersize=3, linewidth=1.1,
+            linestyle=style, label=label, markeredgecolor="white", markeredgewidth=0.4, zorder=3)
+
+
+def _zones(axes, lo: float, hi: float) -> None:
+    """Speedup 1 as a dashed line, a faint tint above (faster than the baseline) and below (slower), on every panel
+    of a shared y range."""
+    for ax in axes:
+        ax.set_ylim(lo, hi)
+        ax.axhspan(1, hi, color=GAIN_TINT, alpha=0.06, linewidth=0, zorder=0)
+        ax.axhspan(lo, 1, color=LOSS_TINT, alpha=0.06, linewidth=0, zorder=0)
+        ax.axhline(1, color=MUTED, linewidth=0.7, linestyle=(0, (3, 2)), zorder=1)
+
+
+def _small_axis(ax, xlog: bool, ticks: list[float], xlabel: str, letter: str, title: str) -> None:
+    _style_axis(ax, xlog=xlog, ylog=True)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([_tick_label(t) for t in ticks])
+    if xlog:
+        ax.minorticks_off()
+    ax.tick_params(labelsize=6, pad=1.5, length=2)
+    ax.set_xlabel(xlabel, fontsize=6.5, labelpad=1.5)
+    ax.set_title(f"$\\bf{{({letter})}}$ {title}", fontsize=7, color=INK, loc="left", pad=3)
+
+
+def _small_legend(ax, **kwargs) -> None:
+    ax.legend(fontsize=SMALL, handlelength=1.6, handletextpad=0.4, borderaxespad=0.3, labelspacing=0.25,
+              **kwargs)
+
+
+def _y_range(*columns: pd.Series) -> tuple[float, float]:
+    values = pd.concat(columns).dropna()
+    return min(values.min(), 1) / 1.6, max(values.max(), 1) * 1.9
+
+
+def _save_pair(fig, axes, ylabel: str, out: Path) -> None:
+    axes[0].set_ylabel(ylabel, fontsize=6.5, labelpad=1.5)
+    fig.subplots_adjust(left=0.13, right=0.94, bottom=0.2, top=0.9, wspace=0.08)
+    save_figure(fig, out)
+
+
+def plot_paper_selectivity_locality(summaries: dict[str, pd.DataFrame], out: Path) -> None:
+    """(a) B2: derived full over pattern-only against σ, a line per query series; (b) B3: derived full and extended
+    blocks over pattern-only against the share of hops that leave the pod, to the whole answer (solid) and to the
+    first result (dotted)."""
+    if not {"b2", "b3"} <= summaries.keys():
+        return
+    fig, axes = plt.subplots(1, 2, figsize=(COLUMN_IN, 1.75), sharey=True)
+    left, right = axes
+    b2 = summaries["b2"][summaries["b2"]["arm"] == "derived"]
+    b3 = summaries["b3"][summaries["b3"]["arm"].isin(["derived", "derived-extended"])]
+
+    _small_axis(left, True, [0.001, 0.01, 0.1, 1, 8], "selectivity σ", "a", "B2: selectivity")
+    for series, (name, colour, marker) in SERIES_STYLE.items():
+        _line(left, b2[b2["series"] == series].sort_values("sigma"), "sigma", colour, marker, name)
+    _small_legend(left, loc="upper right")
+
+    _small_axis(right, False, [0, 0.25, 0.5, 0.75, 1], "hops to another pod h", "b", "B3: hop locality")
+    right.set_xticklabels(["0", ".25", ".5", ".75", "1"])
+    for arm in ("derived", "derived-extended"):
+        part = b3[b3["arm"] == arm].sort_values("hop_share")
+        _line(right, part, "hop_share", ARMS[arm][1], ARMS[arm][2], None)
+        _line(right, part, "hop_share", ARMS[arm][1], ARMS[arm][2], None, style=(0, (1, 1.2)),
+              metric="first_speedup")
+    handles = [plt.Line2D([], [], color=ARMS[a][1], marker=ARMS[a][2], markersize=3, linewidth=1.1,
+                          markeredgecolor="white", markeredgewidth=0.4, label=l)
+               for a, l in (("derived", "derived full"), ("derived-extended", "+ extended blocks"))]
+    handles += [plt.Line2D([], [], color=MUTED, linewidth=1.0, linestyle=st, label=l)
+                for l, st in (("whole answer", "-"), ("first result", (0, (1, 1.2))))]
+    _small_legend(right, handles=handles, loc="center left", bbox_to_anchor=(0.28, 0.52))
+    right.tick_params(labelleft=False)
+
+    _zones(axes, *_y_range(b2["whole_speedup"], b3["whole_speedup"], b3["first_speedup"]))
+    _save_pair(fig, axes, "speedup over pattern-only", out / "micro-selectivity-locality")
+
+
+def plot_paper_bound(summaries: dict[str, pd.DataFrame], out: Path) -> None:
+    """(a) B4b: binding a trickling seed over derived full against the number of seed documents, a line per σ;
+    (b) B4c: bound composites with the rule's 500-value threshold and without it over derived full, against the
+    seed's size, σ = 1 solid and 0.1 dashed."""
+    if not {"b4b", "b4c"} <= summaries.keys():
+        return
+    fig, axes = plt.subplots(1, 2, figsize=(COLUMN_IN, 1.75), sharey=True)
+    left, right = axes
+    b4b = summaries["b4b"][summaries["b4b"]["arm"] == "derived-bound-bind-trickling"]
+    b4c = summaries["b4c"][summaries["b4c"]["arm"].isin(["derived-bound", "derived-bound-no-threshold"])]
+
+    _small_axis(left, True, [1, 10, 100, 2000], "seed documents", "a", "B4b: trickling seed")
+    for sigma, colour in SIGMA_COLOURS.items():
+        _line(left, b4b[b4b["sigma"] == sigma].sort_values("seed_documents"), "seed_documents", colour, "v",
+              f"σ = {sigma:g}")
+    _small_legend(left, loc="lower right", ncol=2, columnspacing=0.6)
+
+    _small_axis(right, True, [250, 1000, 10000, 50000], "seed values n", "b", "B4c: one-shot seed")
+    right.set_xlim(250 / 1.6, 50000 * 1.6)
+    styles = {1.0: "-", 0.1: (0, (2, 1.2))}
+    for arm in ("derived-bound", "derived-bound-no-threshold"):
+        for sigma, style in styles.items():
+            _line(right, b4c[(b4c["arm"] == arm) & (b4c["sigma"] == sigma)].sort_values("values"), "values",
+                  ARMS[arm][1], ARMS[arm][2], None, style)
+    handles = [plt.Line2D([], [], color=ARMS[a][1], marker=ARMS[a][2], markersize=3, linewidth=1.1,
+                          markeredgecolor="white", markeredgewidth=0.4, label=l)
+               for a, l in (("derived-bound", "rule (500)"), ("derived-bound-no-threshold", "no threshold"))]
+    handles += [plt.Line2D([], [], color=MUTED, linewidth=1.0, linestyle=st, label=f"σ = {s:g}")
+                for s, st in styles.items()]
+    _small_legend(right, handles=handles, loc="lower left")
+    right.tick_params(labelleft=False)
+
+    _zones(axes, *_y_range(b4b["whole_speedup"], b4c["whole_speedup"]))
+    _save_pair(fig, axes, "speedup over derived full", out / "micro-bound-composites")
 
 
 def main() -> None:
@@ -279,18 +419,22 @@ def main() -> None:
     wrong = executions[~executions["correct"]]
     print(f"{len(points)} points, {len(executions)} executions, {len(wrong)} not complete and correct")
 
+    summaries = {}
     for block in ("b2", "b3", "b4a", "b4b", "b4c", "b5"):
         part = executions[executions["block"] == block].dropna(axis=1, how="all")
         arms = [a for a in ARMS if a in set(part["arm"])]
         baseline = "derived-pattern-only" if "derived-pattern-only" in arms else "derived"
         summary = summarize(part, baseline)
         summary.to_csv(args.out_dir / f"{block}.csv", index=False)
+        summaries[block] = summary
         if block == "b5":
-            plot_b5(summary, arms, args.out_dir)
+            plot_b5(summary, arms, args.out_dir, baseline)
         else:
             plot_block(summary, block, BLOCKS[block], arms, baseline, args.out_dir)
         print(f"{block}: {part['label'].nunique()} points, arms {', '.join(ARMS[a][0] for a in arms)}; "
               f"baseline {ARMS[baseline][0]}")
+    plot_paper_selectivity_locality(summaries, args.out_dir)
+    plot_paper_bound(summaries, args.out_dir)
 
 
 if __name__ == "__main__":

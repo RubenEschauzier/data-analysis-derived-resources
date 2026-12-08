@@ -33,22 +33,57 @@ MILESTONE_LABELS = {"half the answer": "first 50%"}
 def load_sweep(sweep: Path, combinations: dict[str, str]) -> dict[float, list[Configuration]]:
     """The configurations at every point of a sweep laid out as `<prefix><value>/combination_<i>/query-executions.csv`.
 
-    @param combinations  Configuration name to combination number, e.g. {"pattern-only": "1"}.
+    @param combinations  Configuration name to combination number, e.g. {"pattern-only": "1"}. A number written
+        `<i>@<point>` takes that combination from the one point (e.g. "3@0") and uses it at every point: for a
+        configuration the swept variable cannot affect, run once, such as traversal only along the endpoint fraction
+        (the data and queries are the same at every fraction, and traversal never queries a publisher's endpoint).
     @return Per point value (from the folder name, e.g. x0.5 -> 0.5), its configurations, ordered by value.
     """
-    points = {}
+    folders = {}
     for folder in sweep.iterdir():
         value = re.search(r"\d+(\.\d+)?$", folder.name)
         if folder.is_dir() and value:
-            points[float(value.group())] = [
-                Configuration(name, load_executions(folder / f"combination_{number}" / "query-executions.csv"))
-                for name, number in combinations.items()]
+            folders[float(value.group())] = folder
+    fixed = {}
+    for name, number in combinations.items():
+        if "@" in number:
+            combination, point = number.split("@")
+            if float(point) not in folders:
+                raise ValueError(f"{name}: no point {point} in {sweep}")
+            fixed[name] = load_executions(folders[float(point)] / f"combination_{combination}" / "query-executions.csv")
+    points = {}
+    for value, folder in folders.items():
+        points[value] = [
+            Configuration(name, fixed[name] if name in fixed else
+                          load_executions(folder / f"combination_{number}" / "query-executions.csv"))
+            for name, number in combinations.items()]
     return dict(sorted(points.items()))
 
 
+# A sweep of shares (the fraction of publishers with an endpoint, 0 to 1) is drawn on a linear axis in percent;
+# a sweep of scales (pod size, number of pods) on a log axis in ×. Set once by `use_share_axis`.
+SHARE_AXIS = False
+
+
+def use_share_axis(share: bool = True) -> None:
+    """Draw the sweep points as shares (linear x axis, percent labels) instead of scales (log x axis, ×)."""
+    global SHARE_AXIS
+    SHARE_AXIS = share
+
+
 def point_label(value: float) -> str:
-    """How a sweep point is written on the axes: 0.5 -> 0.5×, 4 -> 4×."""
-    return f"{value:g}×"
+    """How a sweep point is written on the axes: 0.5 -> 0.5×, 4 -> 4×; as a share, 0.25 -> 25%."""
+    return f"{value:.0%}" if SHARE_AXIS else f"{value:g}×"
+
+
+def _point_scale(ax, values: list[float], margin: float) -> None:
+    """The x scale and limits of a sweep: log with a multiplicative margin, or linear with 1/margin-ish room."""
+    if SHARE_AXIS:
+        pad = 0.06 * max(values[-1] - values[0], 0.25)
+        ax.set_xlim(values[0] - pad, values[-1] + pad)
+    else:
+        ax.set_xscale("log", base=2)
+        ax.set_xlim(values[0] / margin, values[-1] * margin)
 
 
 def scaling_times(points: dict[float, list[Configuration]], timeout_ms: float, seed: int = 0,
@@ -106,9 +141,8 @@ def template_ratios(classified: pd.DataFrame, threshold: float = THRESHOLD) -> p
 
 
 def _point_axis(ax, values: list[float], label: str) -> None:
-    """A log x-axis ticked at the sweep's points."""
-    ax.set_xscale("log", base=2)
-    ax.set_xlim(values[0] / 1.35, values[-1] * 1.35)
+    """An x-axis (log, or linear for shares) ticked at the sweep's points."""
+    _point_scale(ax, values, 1.35)
     ax.xaxis.set_major_locator(FixedLocator(values))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: point_label(v)))
     ax.xaxis.set_minor_locator(NullLocator())
@@ -126,29 +160,37 @@ def _ratio_y_axis(ax, low: float, high: float) -> None:
     ax.yaxis.set_minor_formatter(NullFormatter())
 
 
-def plot_scaling(speedups: pd.DataFrame, out: Path, baseline: str, hero: str, variable: str) -> None:
+def plot_scaling(speedups: pd.DataFrame, out: Path, baseline: str, hero: str, variable: str,
+                 lower_bound: bool = False) -> None:
     """The hero's paired speedups over the baseline to the first 10%, half and whole answer along the sweep.
 
     Each with its 95% bootstrap interval over the point's instances, dodged along x so they do not hide each other.
+    With `lower_bound`, the lower bound that also counts the instances only the baseline never reached, at the
+    timeout (`at_least`): for a baseline that times out on most instances, where the speedup over the instances
+    both complete leaves out where the gain is largest.
     """
     shown = speedups[speedups["milestone"].isin(SCALING_MILESTONES)]
+    if lower_bound:
+        shown = shown.assign(speedup=shown["at_least"], ci_low=shown["at_least_low"],
+                             ci_high=shown["at_least_high"])
     values = sorted(shown["point"].unique())
     with plt.rc_context(headline_rc()):
         fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.1))
         for offset, milestone in zip((0.93, 1.0, 1.075), SCALING_MILESTONES):
             frame = shown[shown["milestone"] == milestone]
             color, dash = MILESTONE_STYLE[milestone]
-            x = frame["point"] * offset
+            x = frame["point"] + (offset - 1) * 0.4 if SHARE_AXIS else frame["point"] * offset
             ax.vlines(x, frame["ci_low"], frame["ci_high"], color=color, linewidth=0.9, alpha=0.8, zorder=2)
             ax.plot(x, frame["speedup"], color=color, linestyle=dash, linewidth=1.5, marker="o", markersize=3,
                     zorder=3)
         _ratio_y_axis(ax, min(0.95, shown["ci_low"].min() / 1.05), shown["ci_high"].max() * 1.05)
         _point_axis(ax, values, variable)
-        ax.set_ylabel(f"Speedup over {baseline}", labelpad=3)
+        ax.set_ylabel(f"Speedup over {baseline}" + (" (at least)" if lower_bound else ""), labelpad=3)
         # Lines without markers and long enough to show the dash, so each pattern reads in the legend
         ax.legend(handles=[Line2D([], [], color=MILESTONE_STYLE[m][0], linestyle=MILESTONE_STYLE[m][1], linewidth=1.5,
                                   label=MILESTONE_LABELS.get(m, m)) for m in SCALING_MILESTONES],
-                  loc="upper left", frameon=False, handlelength=3.6, borderaxespad=0.2, labelspacing=0.35)
+                  loc="lower right" if lower_bound else "upper left", frameon=False, handlelength=3.6,
+                  borderaxespad=0.2, labelspacing=0.35)
         ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
         ax.set_axisbelow(True)
         ax.spines["left"].set_visible(True)
@@ -278,8 +320,7 @@ def plot_template_ratios(templates: pd.DataFrame, out: Path, baseline: str, vari
             ax.set_title(name, loc="left", fontsize=7, pad=2)
             ax.set_yscale("log")
             ax.set_ylim(low, high)
-            ax.set_xscale("log", base=2)
-            ax.set_xlim(values[0] / 1.4, values[-1] * 1.4)
+            _point_scale(ax, values, 1.4)
             ax.xaxis.set_major_locator(FixedLocator(values))
             ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: point_label(v)))
             ax.xaxis.set_minor_locator(NullLocator())

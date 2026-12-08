@@ -3,20 +3,9 @@ __pycache__/
 *.pyc
 output/
 
-# Raw run data and generated analysis output: kept locally, too large for the repo
-data-fedshop-v1/
-data-fedshop-full-*/
-data-solidbench-*/
-data-instance0-*/
-output-fedshop-v1/
-output-fedshop-full-*/
-output-solidbench-*/
-data-fedshop-n-pods-*/
-output-fedshop-n-pods-*/
-data-fedshop-pod-size-*/
-output-fedshop-pod-size-*/
-data-fedshop-micro-*/
-output-fedshop-micro-*/
+# Raw run data and generated analysis output: kept locally, too large for the repo.
+# experiments/<experiment>/{data,output}/<date>/, with replaced runs under superseded/
+experiments/
 
-# In-progress downloads from running VMs, with their analysis output
-in-progress-*/
+# Partial downloads from running VMs (archive/output-data-old is tracked)
+archive/in-progress-*/

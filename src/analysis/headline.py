@@ -97,6 +97,10 @@ def load_executions(path: Path) -> pd.DataFrame:
         # FedShop also records each component's peak, its highest CPU use over one 50 ms sample (100 = one core):
         # `server_peak_cores` sums them, an upper bound of the servers' combined peak as they need not peak together
         df["server_peak_cores"] = math.nan
+        # HTTP requests the engine sent (jbr records a count; a list of requests is counted)
+        df["http_requests"] = df["httpRequests"].apply(lambda r: len(r) if isinstance(r, list) else r) \
+            if "httpRequests" in df else math.nan
+        df["http_requests"] = pd.to_numeric(df["http_requests"], errors="coerce")
         if "engineCpuSeconds" in df:
             number = lambda column: pd.to_numeric(df[column], errors="coerce")
             df["client_cpu_ms"] = number("engineCpuSeconds") * 1000
@@ -106,7 +110,7 @@ def load_executions(path: Path) -> pd.DataFrame:
             for column, raw in (("server_cpu_ms", "serverCpuTime"), ("client_cpu_ms", "endpointCpuTime")):
                 df[column] = pd.to_numeric(df[raw], errors="coerce") if raw in df else math.nan
         return df[["name", "id", "instance", "time_ms", "reference_rows", "arrivals", "delivered",
-                   "server_cpu_ms", "client_cpu_ms", "server_peak_cores"]]
+                   "server_cpu_ms", "client_cpu_ms", "server_peak_cores", "http_requests"]]
     df = pd.read_csv(path, sep=";", dtype={"id": str}, keep_default_na=False)
     df["instance"] = df["name"] + "#" + df["id"]
     df["time_ms"] = pd.to_numeric(df["time"], errors="coerce")
@@ -307,11 +311,13 @@ def paired_speedups(baseline: Configuration, config: Configuration, timeout_ms: 
 
     `speedup` and its 95% interval (`ci_low`, `ci_high`; bootstrap over instances) use the instances
     where both reached the milestone in every repetition. `at_least` also counts the instances where
-    only the baseline did not, at the timeout: their speedup is a lower bound, and so is this mean.
+    only the baseline did not, at the timeout: their speedup is a lower bound, and so is this mean
+    (`at_least_low`, `at_least_high`: its 95% interval, bootstrap over those instances).
     `excluded_config` counts instances the configuration did not reach but the baseline did, which
     neither number includes. Returns (summary, per-instance speedups).
     """
     rng = np.random.default_rng(seed)
+    bound_rng = np.random.default_rng(seed + 1)  # its own stream: the intervals of `speedup` stay as they were
     base, conf = instance_milestones(baseline, timeout_ms), instance_milestones(config, timeout_ms)
     shared = base.index.intersection(conf.index)
     base, conf = base.loc[shared], conf.loc[shared]
@@ -325,6 +331,8 @@ def paired_speedups(baseline: Configuration, config: Configuration, timeout_ms: 
         if len(logs) == 0:
             continue
         means = np.exp(rng.choice(logs, (resamples, len(logs))).mean(axis=1))
+        bound_logs = np.log(ratio[both | only_base].to_numpy())
+        bound_means = np.exp(bound_rng.choice(bound_logs, (resamples, len(bound_logs))).mean(axis=1))
         best = ratio[both].idxmax()
         rows.append({
             "configuration": config.name, "milestone": label, "instances": int(both.sum()),
@@ -333,7 +341,9 @@ def paired_speedups(baseline: Configuration, config: Configuration, timeout_ms: 
             "faster": int((ratio[both] > 1).sum()), "slower": int((ratio[both] < 1).sum()),
             "median": float(ratio[both].median()),
             "up_to": float(ratio[best]), "up_to_instance": best,
-            "at_least": float(np.exp(np.log(ratio[both | only_base].to_numpy()).mean())),
+            "at_least": float(np.exp(bound_logs.mean())),
+            "at_least_low": float(np.percentile(bound_means, 2.5)),
+            "at_least_high": float(np.percentile(bound_means, 97.5)),
             "censored_baseline": int(only_base.sum()), "excluded_config": int(only_conf.sum()),
         })
         per_instance.append(pd.DataFrame({
@@ -798,11 +808,17 @@ def has_cpu(config: Configuration) -> bool:
         and config.executions[["server_cpu_ms", "client_cpu_ms"]].notna().all().all()
 
 
-def cost_ratios(configs: list[Configuration], baseline: str, timeout_ms: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+class NoUntimedInstances(ValueError):
+    """No instance is left for the CPU figures: in each, some configuration times out."""
+
+
+def cost_ratios(configs: list[Configuration], baseline: str, timeout_ms: float,
+                untimed_only: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Per instance and per repetition, speedup and CPU ratios against the baseline.
 
-    Instances where any configuration times out (median time within 1% of `timeout_ms`) are left
-    out: their time is the timeout, not the query's. Returns (per-instance medians over
+    By default instances where any configuration times out (median time within 1% of `timeout_ms`) are left
+    out: their time is the timeout, not the query's. With `untimed_only=False` every instance is kept, flagged
+    in `timed_out`; there the speedup is a lower bound and the CPU a measure up to the timeout. Returns (per-instance medians over
     repetitions, the same per repetition), both with columns configuration, instance, speedup,
     cpu_ratio, server_ratio, client_ratio, and the CPU seconds behind them.
     """
@@ -811,7 +827,9 @@ def cost_ratios(configs: list[Configuration], baseline: str, timeout_ms: float) 
     runs["cpu_ms"] = runs["server_cpu_ms"] + runs["client_cpu_ms"]
     medians = runs.groupby(["configuration", "instance"])[["time_ms", "server_cpu_ms", "client_cpu_ms", "cpu_ms"]].median()
     timed_out = (medians["time_ms"] >= 0.99 * timeout_ms).groupby("instance").any()
-    kept = timed_out.index[~timed_out]
+    kept = timed_out.index[~timed_out] if untimed_only else timed_out.index
+    if len(kept) == 0:
+        raise NoUntimedInstances("every instance has a configuration that times out")
 
     def ratios(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
         frame = frame[frame.index.get_level_values("instance").isin(kept)]
@@ -827,7 +845,8 @@ def cost_ratios(configs: list[Configuration], baseline: str, timeout_ms: float) 
                 "server_ratio": own["server_cpu_ms"] / base_aligned["server_cpu_ms"],
                 "client_ratio": own["client_cpu_ms"] / base_aligned["client_cpu_ms"],
                 "server_cpu_s": own["server_cpu_ms"] / 1000, "client_cpu_s": own["client_cpu_ms"] / 1000,
-                "time_s": own["time_ms"] / 1000}).reset_index())
+                "time_s": own["time_ms"] / 1000,
+                "timed_out": timed_out.reindex(own.index.get_level_values("instance")).to_numpy()}).reset_index())
         return pd.concat(out, ignore_index=True)
 
     per_repetition = runs.set_index(["configuration", "instance", "repetition"])[
@@ -897,18 +916,20 @@ def ratio_axes(ax, values: np.ndarray, quadrant_label: bool = True, diagonal_lab
             ha="left", va="top", fontsize=5.3, color=HEADLINE_MUTED)
 
 
-def label_quadrants(ax, cpu_ratio: pd.Series, y_ratio: pd.Series, y_words: tuple[str, str]) -> None:
+def label_quadrants(ax, cpu_ratio: pd.Series, y_ratio: pd.Series, y_words: tuple[str, str],
+                    x_words: tuple[str, str] = ("less CPU", "more CPU")) -> None:
     """Write in each corner of ratio axes how many points lie in that quadrant around (1, 1).
 
     @param y_words  What lies above and below 1 on the y-axis, e.g. ("faster", "slower").
+    @param x_words  What lies left and right of 1 on the x-axis.
     """
     low, high = ax.get_xlim()
     above, cheaper = y_ratio > 1, cpu_ratio < 1
     for count, words, x, y, ha, va in (
-            ((above & cheaper).sum(), f"{y_words[0]}, less CPU", low * 1.12, high / 1.12, "left", "top"),
-            ((above & ~cheaper).sum(), f"{y_words[0]}, more CPU", high / 1.12, high / 1.12, "right", "top"),
-            ((~above & cheaper).sum(), f"{y_words[1]}, less CPU", low * 1.12, low * 1.12, "left", "bottom"),
-            ((~above & ~cheaper).sum(), f"{y_words[1]}, more CPU", high / 1.12, low * 1.12, "right", "bottom")):
+            ((above & cheaper).sum(), f"{y_words[0]}, {x_words[0]}", low * 1.12, high / 1.12, "left", "top"),
+            ((above & ~cheaper).sum(), f"{y_words[0]}, {x_words[1]}", high / 1.12, high / 1.12, "right", "top"),
+            ((~above & cheaper).sum(), f"{y_words[1]}, {x_words[0]}", low * 1.12, low * 1.12, "left", "bottom"),
+            ((~above & ~cheaper).sum(), f"{y_words[1]}, {x_words[1]}", high / 1.12, low * 1.12, "right", "bottom")):
         ax.text(x, y, f"{count} {words}".replace(", ", ",\n"), ha=ha, va=va, fontsize=5.6, color=HEADLINE_MUTED,
                 zorder=5, linespacing=1.1, path_effects=[patheffects.withStroke(linewidth=2.2, foreground="white")])
 
@@ -943,55 +964,190 @@ def draw_boxes(ax, groups: list[np.ndarray], censored: list[np.ndarray], positio
         ax.scatter(x[bounds], values[bounds], s=7, facecolor="white", edgecolor=color, linewidth=0.6, zorder=4)
 
 
+def _geomean_panel(ax, summary: pd.DataFrame, configs: list[Configuration], styles: dict, slots: dict, baseline: str,
+                   hero: str, span: np.ndarray) -> list:
+    """Every configuration as a marker at its geometric means; bars the range over repetitions. Returns legend handles."""
+    from matplotlib.lines import Line2D
+    ratio_axes(ax, span)
+    handles = []
+    for _, row in summary.sort_values("configuration", key=lambda c: c.map(slots)).iterrows():
+        name = row["configuration"]
+        color, size = styles[name][0], (5.5 if name == hero else 4.5)
+        ax.errorbar(row["cpu_ratio"], row["speedup"],
+                    # The centre (over per-instance medians) can lie just outside the range of the per-repetition
+                    # values (medians do not commute), so a bar's length is at least 0
+                    xerr=[[max(0.0, row["cpu_ratio"] - row["cpu_ratio_low"])],
+                          [max(0.0, row["cpu_ratio_high"] - row["cpu_ratio"])]],
+                    yerr=[[max(0.0, row["speedup"] - row["speedup_low"])],
+                          [max(0.0, row["speedup_high"] - row["speedup"])]],
+                    fmt=MARKERS[slots[name]], markersize=size, color=color, markeredgecolor="white",
+                    markeredgewidth=0.6, elinewidth=0.7, capsize=0, zorder=4)
+        handles.append(Line2D([], [], linestyle="none", marker=MARKERS[slots[name]], markersize=size,
+                              color=color, markeredgecolor="white", markeredgewidth=0.6,
+                              label=f"{name} (baseline)" if name == baseline else name))
+    return handles
+
+
 def plot_cost(configs: list[Configuration], summary: pd.DataFrame, per_instance: pd.DataFrame, out: Path,
-              baseline: str, hero: str) -> None:
+              baseline: str, hero: str, summary_all: pd.DataFrame | None = None,
+              per_instance_all: pd.DataFrame | None = None) -> None:
     """Speedup against CPU cost: (a) every configuration, (b) the hero per instance.
 
     Both axes are ratios to the baseline on log scales. Left of 1 uses less CPU (engine plus
     servers), above 1 is faster; on the diagonal the speedup equals the extra CPU spent.
+    With `summary_all` and `per_instance_all` (every instance, timed-out ones included) there are three panels:
+    (a) the instances where nothing times out, (b) every instance, (c) the hero per instance over every
+    instance. Where the baseline times out the speedup is a lower bound and the CPU is measured up to the timeout.
     """
     from matplotlib.lines import Line2D
     slots = {c.name: c.slot for c in configs}
     styles = {name: line_style(name, baseline, hero) for name in slots}
-    mine = per_instance[per_instance["configuration"] == hero]
+    color = styles[hero][0]
+    both = summary_all is not None
+    mine = (per_instance_all if both else per_instance)
+    mine = mine[mine["configuration"] == hero]
+    bar_columns = ["cpu_ratio_low", "cpu_ratio_high", "speedup_low", "speedup_high"]
 
     with plt.rc_context(headline_rc()):
-        fig, axes = plt.subplots(1, 2, figsize=(COLUMN_IN, 1.9))
+        fig, axes = plt.subplots(1, 3 if both else 2, figsize=(COLUMN_IN * (1.55 if both else 1.0), 1.9))
+        # One span for the geometric-mean panels, so the two instance sets can be compared by eye
+        span = np.concatenate([summary[bar_columns].to_numpy().ravel()] +
+                              ([summary_all[bar_columns].to_numpy().ravel()] if both else []))
+        n_kept = int(summary["instances"].iloc[0])
+        handles = _geomean_panel(axes[0], summary, configs, styles, slots, baseline, hero, span)
+        axes[0].set_title(f"(a) Geo. mean, {n_kept} instances\nwithout a timeout" if both else "(a) Geometric mean",
+                          fontsize=7, loc="left", pad=3, linespacing=1.2)
+        axes[0].set_ylabel("Speedup", labelpad=2)
+        if both:
+            _geomean_panel(axes[1], summary_all, configs, styles, slots, baseline, hero, span)
+            axes[1].set_title(f"(b) Geo. mean, all {int(summary_all['instances'].iloc[0])}\ninstances (bounds)", fontsize=7,
+                              loc="left", pad=3, linespacing=1.2)
+            axes[1].set_yticklabels([])
 
-        # (a) every configuration: geometric mean over instances, bars the range over repetitions
-        ax = axes[0]
-        ratio_axes(ax, summary[["cpu_ratio_low", "cpu_ratio_high", "speedup_low", "speedup_high"]].to_numpy())
-        handles = []
-        for _, row in summary.sort_values("configuration", key=lambda c: c.map(slots)).iterrows():
-            name = row["configuration"]
-            color, size = styles[name][0], (5.5 if name == hero else 4.5)
-            ax.errorbar(row["cpu_ratio"], row["speedup"],
-                        xerr=[[row["cpu_ratio"] - row["cpu_ratio_low"]], [row["cpu_ratio_high"] - row["cpu_ratio"]]],
-                        yerr=[[row["speedup"] - row["speedup_low"]], [row["speedup_high"] - row["speedup"]]],
-                        fmt=MARKERS[slots[name]], markersize=size, color=color, markeredgecolor="white",
-                        markeredgewidth=0.6, elinewidth=0.7, capsize=0, zorder=4)
-            handles.append(Line2D([], [], linestyle="none", marker=MARKERS[slots[name]], markersize=size,
-                                  color=color, markeredgecolor="white", markeredgewidth=0.6,
-                                  label=f"{name} (baseline)" if name == baseline else name))
-        ax.set_title("(a) Geometric mean", fontsize=7, loc="left", pad=3)
-        ax.set_ylabel("Speedup", labelpad=2)
-
-        # (b) the hero, one point per instance
-        ax = axes[1]
+        # The hero, one point per instance; filled where some configuration timed out (a bound)
+        ax = axes[-1]
         ratio_axes(ax, mine[["cpu_ratio", "speedup"]].to_numpy(), quadrant_label=False)
-        ax.scatter(mine["cpu_ratio"], mine["speedup"], s=8, facecolor="none", edgecolor=styles[hero][0],
-                   linewidth=0.6, zorder=3)
+        timed = mine["timed_out"].to_numpy(bool) if both else np.zeros(len(mine), bool)
+        ax.scatter(mine.loc[~timed, "cpu_ratio"], mine.loc[~timed, "speedup"], s=8, facecolor="none",
+                   edgecolor=color, linewidth=0.6, zorder=3)
+        ax.scatter(mine.loc[timed, "cpu_ratio"], mine.loc[timed, "speedup"], s=8, color=color, edgecolor="white",
+                   linewidth=0.3, zorder=3)
         share = int(((mine["speedup"] > 1) & (mine["cpu_ratio"] < 1)).sum())
-        ax.set_title(f"(b) {hero}, per instance", fontsize=7, loc="left", pad=3)
+        ax.set_title(f"({'c' if both else 'b'}) {hero}, per instance" + ("\nfilled: a timeout (bounds)" if both else ""),
+                     fontsize=7, loc="left", pad=3, linespacing=1.2)
         low, high = ax.get_xlim()
         ax.text(high / 1.15, low * 1.15, f"{share} of {len(mine)}\nfaster, less CPU", ha="right", va="bottom",
                 fontsize=5.8, color=HEADLINE_MUTED, linespacing=1.1)
 
         for ax in axes:
             ax.set_xlabel("CPU time", labelpad=2)
-        fig.legend(handles=handles[::-1], loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False, ncol=2,
-                   handletextpad=0.2, columnspacing=1.2, borderaxespad=0.0)
+        fig.legend(handles=handles[::-1], loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False,
+                   ncol=4 if both else 2, handletextpad=0.2, columnspacing=1.2, borderaxespad=0.0)
         fig.tight_layout(pad=0.25, w_pad=1.0)
+        save_figure(fig, out)
+
+
+def has_requests(config: Configuration) -> bool:
+    """Whether the executions record how many HTTP requests the engine sent."""
+    return "http_requests" in config.executions and config.executions["http_requests"].notna().all()
+
+
+def request_ratios(configs: list[Configuration], baseline: str, timeout_ms: float) -> pd.DataFrame:
+    """Per instance and configuration: HTTP requests against the baseline, and the speedup to the whole answer.
+
+    Requests are the geometric mean over repetitions of the requests an execution sent until it ended. A baseline
+    run that hit the timeout stopped there with more requests still to send, so its ratio is an upper bound on the
+    saving; `bound` marks those instances (the whole-answer speedup uses the same instance's `kind`).
+    Columns: configuration, instance, template, requests, baseline_requests, requests_ratio, speedup, bound, kind.
+    """
+    by_name = {c.name: c for c in configs}
+    base = by_name[baseline]
+
+    def requests(config: Configuration) -> pd.Series:
+        return config.executions.groupby("instance")["http_requests"].apply(lambda r: geomean(r.clip(lower=1)))
+
+    base_requests, rows = requests(base), []
+    for config in configs:
+        if config.name == baseline:
+            continue
+        _, speedups = paired_speedups(base, config, timeout_ms)
+        whole = speedups[speedups["milestone"] == "whole answer"].set_index("instance")
+        own = requests(config).reindex(whole.index)
+        rows.append(pd.DataFrame({
+            "configuration": config.name, "instance": whole.index, "template": whole["template"].to_numpy(),
+            "requests": own.to_numpy(), "baseline_requests": base_requests.reindex(whole.index).to_numpy(),
+            "requests_ratio": (own / base_requests.reindex(whole.index)).to_numpy(),
+            "speedup": whole["speedup"].to_numpy(), "kind": whole["kind"].to_numpy(),
+            "bound": whole["kind"].isin(["lower bound", "censored"]).to_numpy()}))
+    return pd.concat(rows, ignore_index=True)
+
+
+def request_summary(ratios: pd.DataFrame) -> pd.DataFrame:
+    """Per configuration: geometric mean requests ratio, medians, the whole-answer speedup, and their correlation."""
+    rows = []
+    for name, frame in ratios.groupby("configuration", sort=False):
+        clean = frame.dropna(subset=["requests_ratio", "speedup"])
+        logs = np.log(clean[["requests_ratio", "speedup"]])
+        rows.append({
+            "configuration": name, "instances": len(clean), "requests_ratio": geomean(clean["requests_ratio"]),
+            "median_requests": float(clean["requests"].median()),
+            "median_baseline_requests": float(clean["baseline_requests"].median()),
+            "speedup_whole_answer": geomean(clean["speedup"]),
+            "fewer_requests": int((clean["requests_ratio"] < 1).sum()),
+            # Spearman: of ranks, so the bounds (a censored speedup) do not dominate
+            "spearman_requests_speedup": float(-clean["requests_ratio"].rank().corr(clean["speedup"].rank()))
+            if len(clean) > 2 else math.nan,
+            "log_pearson": float(-logs["requests_ratio"].corr(logs["speedup"])) if len(clean) > 2 else math.nan})
+    return pd.DataFrame(rows)
+
+
+def plot_requests(ratios: pd.DataFrame, out: Path, baseline: str, hero: str) -> None:
+    """HTTP requests against the baseline: (a) per instance for every configuration, (b) the hero against its speedup.
+
+    (a) Box plot of requests / baseline's requests (left of 1: fewer), every instance a dot. (b) Per instance, the
+    request ratio against the speedup to the whole answer, both on log scales; points on the diagonal save as much
+    time as requests. Hollow: the baseline timed out, so its requests are those up to the timeout and the ratio is
+    an upper bound on the saving.
+    """
+    from matplotlib.lines import Line2D
+    names = list(ratios["configuration"].unique())
+    colors = [line_style(name, baseline, hero)[0] for name in names]
+    mine = ratios[ratios["configuration"] == hero].dropna(subset=["requests_ratio", "speedup"])
+    color = line_style(hero, baseline, hero)[0]
+    with plt.rc_context(headline_rc()):
+        fig, axes = plt.subplots(1, 2, figsize=(TEXT_IN * 0.75, 2.3))
+        ax = axes[0]
+        groups = [ratios.loc[ratios["configuration"] == n, "requests_ratio"].dropna().to_numpy() for n in names]
+        bounds = [ratios.loc[(ratios["configuration"] == n) & ratios["requests_ratio"].notna(), "bound"].to_numpy()
+                  for n in names]
+        draw_boxes(ax, groups, bounds, list(range(len(names))), colors, width=0.55)
+        log_y_axis(ax, np.concatenate(groups + [np.array([1.0])]), "×")
+        ax.axhline(1, color=HEADLINE_MUTED, linewidth=0.8, zorder=1)
+        ax.set_xlim(-0.6, len(names) - 0.4)
+        ax.set_xticks(range(len(names)), [name.replace(" ", "\n", 1) for name in names])
+        ax.tick_params(axis="x", length=0, labelsize=6.3)
+        ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
+        ax.set_axisbelow(True)
+        ax.spines["left"].set_visible(True)
+        ax.set_title(f"(a) HTTP requests, relative to {baseline}", loc="left", fontsize=7, pad=3)
+
+        ax = axes[1]
+        ratio_axes(ax, mine[["requests_ratio", "speedup"]].to_numpy(), quadrant_label=False, diagonal_label=False)
+        clean = ~mine["bound"].to_numpy(bool)
+        ax.scatter(mine.loc[clean, "requests_ratio"], mine.loc[clean, "speedup"], s=9, color=color,
+                   edgecolor="white", linewidth=0.3, zorder=3)
+        ax.scatter(mine.loc[~clean, "requests_ratio"], mine.loc[~clean, "speedup"], s=9, facecolor="white",
+                   edgecolor=color, linewidth=0.6, zorder=3)
+        label_quadrants(ax, mine["requests_ratio"], mine["speedup"], ("faster", "slower"),
+                        ("fewer requests", "more requests"))
+        ax.set_xlabel(f"HTTP requests, relative to {baseline}", labelpad=2)
+        ax.set_ylabel("Speedup to the whole answer", labelpad=2)
+        ax.set_title(f"(b) {hero}, per instance", loc="left", fontsize=7, pad=3)
+        fig.legend(handles=[Line2D([], [], linestyle="none", marker="o", markersize=3.5, markerfacecolor="white",
+                                   markeredgecolor=HEADLINE_MUTED,
+                                   label=f"{baseline} timed out (its requests and answer time are bounds)")],
+                   loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False, borderaxespad=0.0)
+        fig.tight_layout(pad=0.25, w_pad=1.2)
         save_figure(fig, out)
 
 

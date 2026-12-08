@@ -27,7 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from analysis.correctness import to_markdown
 from analysis.load import instance_load, load_ratios, load_summary, plot_load, plot_load_vs_work
-from analysis.headline import (HERO, Configuration, arrival_curves, baseline_times, cost_ratios, cost_summary,
+from analysis.headline import (HERO, Configuration, NoUntimedInstances, arrival_curves, baseline_times, cost_ratios, cost_summary,
+                               has_requests, plot_requests, request_ratios, request_summary,
                                cost_milestones, has_cpu, load_configurations, plot_cost, plot_cost_milestones,
                                milestone_times, paired_speedups, plot_arrival, plot_headline, plot_milestones,
                                plot_speedups, repetition_curves, summarize, LEVELS, baseline_scale,
@@ -154,10 +155,22 @@ def render(args: argparse.Namespace, configs: list[Configuration], parser: argpa
     paired_per_instance.to_csv(args.out_dir / "paired-per-instance.csv", index=False)
 
     cost_report = []
-    if all(has_cpu(c) for c in configs):
-        per_instance, per_rep = cost_ratios(configs, baseline_name, args.timeout_ms)
+    cpu_in_input = all(has_cpu(c) for c in configs)
+    cpu_figures = cpu_in_input
+    if cpu_figures:
+        try:
+            per_instance, per_rep = cost_ratios(configs, baseline_name, args.timeout_ms)
+        except NoUntimedInstances:
+            print("every instance has a configuration that times out: the CPU figures are left out")
+            cpu_figures = False
+    if cpu_figures:
         cost = cost_summary(per_instance, per_rep)
-        plot_cost(configs, cost, per_instance, args.out_dir / "cost", baseline_name, hero)
+        # The same over every instance, timed-out ones included (bounds): the untimed instances are the easy ones
+        per_instance_all, per_rep_all = cost_ratios(configs, baseline_name, args.timeout_ms, untimed_only=False)
+        cost_all = cost_summary(per_instance_all, per_rep_all)
+        plot_cost(configs, cost, per_instance, args.out_dir / "cost", baseline_name, hero, cost_all, per_instance_all)
+        per_instance_all.to_csv(args.out_dir / "cost-per-instance-all.csv", index=False)
+        cost_all.to_csv(args.out_dir / "cost-all.csv", index=False)
         per_instance.to_csv(args.out_dir / "cost-per-instance.csv", index=False)
         cost.to_csv(args.out_dir / "cost.csv", index=False)
         if hero != baseline_name:
@@ -178,6 +191,11 @@ def render(args: argparse.Namespace, configs: list[Configuration], parser: argpa
                        f"{baseline_name}'s time / the configuration's), geometric means, with the lowest and "
                        "highest over repetitions. Totals are CPU seconds summed over those instances.", "",
                        to_markdown(cost.round(3)), "",
+                       f"### The same over every instance ({cost_all['instances'].iloc[0]})", "",
+                       "Instances where some configuration times out are included. There the baseline's time is the "
+                       "timeout, so the speedup is a lower bound, and the CPU of a run that hit it is what it used "
+                       "until then. The totals are the CPU seconds spent, the baseline's capped by the timeout.", "",
+                       to_markdown(cost_all.round(3)), "",
                        f"## Server load against server work, vs {baseline_name}", "",
                        "Per instance, geometric means over repetitions: average load = server CPU s / execution time "
                        "(cores); peak load = the sum of each server component's highest 50 ms CPU sample (cores, an "
@@ -185,8 +203,26 @@ def render(args: argparse.Namespace, configs: list[Configuration], parser: argpa
                        f"instances; `_ratio` is per instance against {baseline_name}, `_higher` counts instances above "
                        "it. Timed-out runs are measured up to the timeout.", "",
                        to_markdown(load.round(3)), ""]
-    else:
+    elif not cpu_in_input:
         print("no per-run server CPU in the input: the CPU figure is left out")
+
+    request_report = []
+    if hero != baseline_name and all(has_requests(c) for c in configs):
+        req = request_ratios(configs, baseline_name, args.timeout_ms)
+        req_summary = request_summary(req)
+        plot_requests(req, args.out_dir / "requests", baseline_name, hero)
+        req.to_csv(args.out_dir / "requests-per-instance.csv", index=False)
+        req_summary.to_csv(args.out_dir / "requests.csv", index=False)
+        request_report = [f"## HTTP requests, vs {baseline_name}", "",
+                          "Per instance, the geometric mean over repetitions of the requests an execution sent until "
+                          f"it ended; `requests_ratio` = configuration / {baseline_name}, geometric mean over "
+                          "instances. A baseline run that hit the timeout stopped with requests still to send, so its "
+                          "ratio is an upper bound on the saving. `speedup_whole_answer` is the paired speedup to the "
+                          "whole answer; the two correlations are over instances (Spearman on ranks, Pearson on the "
+                          "logs), negated so that a positive value means fewer requests go with a bigger speedup.", "",
+                          to_markdown(req_summary.round(3)), ""]
+    elif hero != baseline_name:
+        print("no HTTP request counts in the input: the request figure is left out")
 
     empty = sorted(set(baseline.executions.loc[baseline.executions["reference_rows"] == 0, "instance"]))
     instances = max(frame.shape[1] for frame in curves.values())
@@ -219,7 +255,7 @@ def render(args: argparse.Namespace, configs: list[Configuration], parser: argpa
               "delivered over log-time from 0.01x up to that time.", "", to_markdown(summary.round(3)), "",
               f"## Milestones against {baseline_name}", "",
               f"Ratio = configuration / {baseline_name} per instance (below 1 is faster).", "",
-              to_markdown(ratios.round(3)), "", *cost_report,
+              to_markdown(ratios.round(3)), "", *cost_report, *request_report,
               f"Left out (empty reference answer): {', '.join(empty) if empty else 'none'}."]
     (args.out_dir / "summary.md").write_text("\n".join(report) + "\n")
     print("\n".join(report))
