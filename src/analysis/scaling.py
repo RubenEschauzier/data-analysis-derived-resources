@@ -27,6 +27,7 @@ SCALING_MILESTONES = ("first 10%", "half the answer", "whole answer")
 # Hero blue, light to dark, so the whole answer (the class metric) reads first
 MILESTONE_STYLE = {"first 10%": ("#a3bfe9", (0, (1.2, 1.4))), "half the answer": ("#6d97df", (0, (4.5, 1.6))),
                    "whole answer": ("#1449c2", "solid")}
+MILESTONE_LABELS = {"half the answer": "first 50%"}
 
 
 def load_sweep(sweep: Path, combinations: dict[str, str]) -> dict[float, list[Configuration]]:
@@ -140,11 +141,14 @@ def plot_scaling(speedups: pd.DataFrame, out: Path, baseline: str, hero: str, va
             x = frame["point"] * offset
             ax.vlines(x, frame["ci_low"], frame["ci_high"], color=color, linewidth=0.9, alpha=0.8, zorder=2)
             ax.plot(x, frame["speedup"], color=color, linestyle=dash, linewidth=1.5, marker="o", markersize=3,
-                    zorder=3, label=milestone)
+                    zorder=3)
         _ratio_y_axis(ax, min(0.95, shown["ci_low"].min() / 1.05), shown["ci_high"].max() * 1.05)
         _point_axis(ax, values, variable)
         ax.set_ylabel(f"Speedup over {baseline}", labelpad=3)
-        ax.legend(loc="upper left", frameon=False, handlelength=2.6, borderaxespad=0.2, labelspacing=0.35)
+        # Lines without markers and long enough to show the dash, so each pattern reads in the legend
+        ax.legend(handles=[Line2D([], [], color=MILESTONE_STYLE[m][0], linestyle=MILESTONE_STYLE[m][1], linewidth=1.5,
+                                  label=MILESTONE_LABELS.get(m, m)) for m in SCALING_MILESTONES],
+                  loc="upper left", frameon=False, handlelength=3.6, borderaxespad=0.2, labelspacing=0.35)
         ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
         ax.set_axisbelow(True)
         ax.spines["left"].set_visible(True)
