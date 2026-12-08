@@ -10,6 +10,10 @@
   there instead of running into the timeout?
 - Why do runs miss rows without timing out? E.g. q08 #1, #2 and #4 at pod size 4×: both
   configurations end well within the timeout with 3-7 of 16-18 reference rows.
+- Query structure on SolidBench: `structure.py` covers FedShop; SolidBench needs its templates as `.sparql`
+  files (and has longer paths, where shape may matter more than on FedShop).
+- A website with the full analysis, next to the paper: per template and per instance views (arrival curves,
+  classes, structure, load), filterable by configuration and benchmark. The paper keeps the condensed figures.
 
 Compares SPARQL query-execution runs from two or more engine configurations over
 the same set of query templates: does each configuration return the *same
@@ -160,6 +164,27 @@ does not settle its class is *undetermined*. A run with the whole answer that do
 not censored. With equal references the rate ratio equals the paired speedup to the whole answer.
 `class-rates-<config>.pdf` has box plots per class of both rates and of their ratio,
 `class-by-template.pdf` the class counts per template, `classes.md` the tables.
+
+### Query structure
+
+`structure.py` (`--config` as `headline.py`; `--baseline` repeatable, `--hero`, `--queries` a folder of
+`<template>.sparql`) relates each template's structure to the hero's gain. Templates are
+grouped by how the engine reaches their data: *class enumeration* (a variable constrained only by `rdf:type`
+that no seed IRI reaches), else *backlinks* (a pattern reached only through its object, such as
+`?page fs:listingOf <Product>`), else *forward* (everything reached by following outgoing links from the
+seed IRIs). SERVICE blocks are ignored: only half the shops and review sites have a known endpoint. Shape (star, path, star + path, snowflake,
+cyclic, disconnected) and size are secondary traits; on FedShop they do not separate the gains, the access
+pattern does. `structure.pdf` has every instance's rate ratio (as `classes.py`) per access pattern, one panel per
+baseline; `structure-shapes.pdf` the same per shape, with a sketch of each; `structure-templates.pdf` per template,
+grouped by access pattern; `structure.md` and the CSVs have the tables.
+
+```
+.venv/bin/python structure.py --out-dir output-<name>/structure \
+  --queries ../../querying-derived-resources/fedshop-discovery/experiments/bsbm/discovery/queries \
+  --config "traversal only=$E-adaptive-only.json" --config "pattern-only=$E-derived-pattern-only.json" \
+  --config "derived full=$E-derived-extended-bound.json" \
+  --baseline "traversal only" --baseline pattern-only --hero "derived full"
+```
 
 ### Scaling
 
