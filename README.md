@@ -115,6 +115,19 @@ E=data-<name>/extracted/query-results-raw
 Configuration names are fixed (they set the colours): traversal only, default join;
 traversal only; pattern-only; derived full; final configuration; FedX.
 
+A `headline-vs-<x>` output shows only x and the configurations faster than x, so x is the
+slowest line on the graph.
+
+**Hard and easy queries (added 2026-12-02).** `--split-by <name>` also writes every figure for
+hard and easy query templates apart, into `<out-dir>/hard` and `<out-dir>/easy`, so the many
+short instances don't weigh as much as the long ones in the medians and geometric means. A
+template is hard if the median time of `<name>` over its executions is at least `--split-ms`
+(default 10 s). Templates are split, not instances: an instance classed by its own time would
+carry its noise into the speedups (regression to the mean). Classing by one fixed configuration
+keeps the groups the same in every `headline-vs-<x>` folder. On fedshop-full 2026-11-30 with
+`--split-by pattern-only`, the easy templates are q02, q05, q09, q10 and q11 (pattern-only
+medians 0.5–5 s) and the rest are hard (18–40 s).
+
 `headline-updated.pdf` (added 2026-12-02) is the lead figure with line and band made from
 the same curves. In `headline.pdf` the line is the median over instances of per-instance
 medians, while the band spans the per-repetition curves (the median over instances within

@@ -15,3 +15,8 @@ data-fedshop-n-pods-*/
 output-fedshop-n-pods-*/
 data-fedshop-pod-size-*/
 output-fedshop-pod-size-*/
+data-fedshop-micro-*/
+output-fedshop-micro-*/
+
+# In-progress downloads from running VMs, with their analysis output
+in-progress-*/

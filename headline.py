@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from analysis.correctness import to_markdown
 from analysis.load import instance_load, load_ratios, load_summary, plot_load, plot_load_vs_work
-from analysis.headline import (HERO, arrival_curves, baseline_times, cost_ratios, cost_summary,
+from analysis.headline import (HERO, Configuration, arrival_curves, baseline_times, cost_ratios, cost_summary,
                                cost_milestones, has_cpu, load_configurations, plot_cost, plot_cost_milestones,
                                milestone_times, paired_speedups, plot_arrival, plot_headline, plot_milestones,
                                plot_speedups, repetition_curves, summarize, LEVELS, baseline_scale,
@@ -53,11 +53,42 @@ def main() -> None:
     parser.add_argument("--timeout-ms", type=float, default=180000,
                         help="the engine's query timeout: instances that hit it are left out of the CPU figure "
                              "(default: %(default)s)")
+    parser.add_argument("--split-by", default=None, metavar="NAME",
+                        help="also draw the figures for hard and easy query templates apart, into <out-dir>/hard "
+                             "and <out-dir>/easy: a template is hard if this configuration's median time over its "
+                             "executions is at least --split-ms")
+    parser.add_argument("--split-ms", type=float, default=10000,
+                        help="the median time from which a template is hard (default: %(default)s)")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--title", default=None)
     args = parser.parse_args()
 
     configs = load_configurations(args.config)
+    render(args, configs, parser)
+    if args.split_by:
+        # Hard and easy queries apart, so the many short instances do not weigh as much as the long ones.
+        # Templates, not instances, are split, by one configuration's median time per template: an instance
+        # classed by its own time would carry its noise into the speedups (regression to the mean).
+        by_name = {c.name: c for c in configs}
+        if args.split_by not in by_name:
+            parser.error(f"--split-by {args.split_by!r} is not one of the --config names")
+        medians = by_name[args.split_by].executions.groupby("name")["time_ms"].median()
+        groups = {"hard": sorted(medians.index[medians >= args.split_ms]),
+                  "easy": sorted(medians.index[medians < args.split_ms])}
+        title = args.title or f"FedShop: result arrival against {args.baseline or configs[0].name}"
+        for group, templates in groups.items():
+            if not templates:
+                continue
+            print(f"{group}: {' '.join(templates)}")
+            sub = argparse.Namespace(**{**vars(args), "out_dir": args.out_dir / group,
+                                        "title": f"{title}, {group} queries ({', '.join(templates)}; "
+                                                 f"{args.split_by} median {'≥' if group == 'hard' else '<'} "
+                                                 f"{args.split_ms / 1000:g} s)"})
+            render(sub, [Configuration(c.name, c.executions[c.executions["name"].isin(templates)])
+                         for c in configs], parser)
+
+
+def render(args: argparse.Namespace, configs: list[Configuration], parser: argparse.ArgumentParser) -> None:
     by_name = {c.name: c for c in configs}
     baseline_name = args.baseline or (DEFAULT_BASELINE if DEFAULT_BASELINE in by_name else configs[0].name)
     baseline = by_name[baseline_name]
