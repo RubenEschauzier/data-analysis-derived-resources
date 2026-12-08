@@ -1,5 +1,16 @@
 # Derived-resource benchmark analysis
 
+## TODO
+
+- Full run with a cache in front of the servers. Likely helps traversal-only most, since it serves
+  static files. This is the other end of the caching continuum: no caching is the best case for an
+  endpoint; a plain caching proxy is the best case for static files (endpoints have their own
+  methods, such as sub-query caching).
+- Default ends at ~2400 ms on some queries with fewer results than derived / stems. Why does it stop
+  there instead of running into the timeout?
+- Why do runs miss rows without timing out? E.g. q08 #1, #2 and #4 at pod size 4×: both
+  configurations end well within the timeout with 3-7 of 16-18 reference rows.
+
 Compares SPARQL query-execution runs from two or more engine configurations over
 the same set of query templates: does each configuration return the *same
 answers*, and how fast does it get there?
@@ -78,7 +89,15 @@ the per-repetition curves, i.e. run-to-run noise. `headline.pdf` is the lead fig
 it); `arrival*.pdf` are the plainer variants and `milestones.pdf` the per-instance
 scatter. When the input records CPU time per run (SolidBench's raw JSON: engine and Solid
 server), `cost.pdf` plots speedup against CPU time, both relative to the baseline, over the
-instances where nothing timed out (`--timeout-ms`). It reads FedShop's `query-executions.csv` and SolidBench's raw JSON; SolidBench
+instances where nothing timed out (`--timeout-ms`). `cost-milestones.pdf` keeps every instance: per instance,
+the speedup to the first 10%, half and the whole answer against CPU time, one panel per milestone,
+for the hero; instances where a repetition timed out are hollow (CPU spent until the timeout). FedShop's
+raw JSON counts the engine as client and CSS plus the known and discovered SPARQL endpoints as server
+(not the measuring proxy). `load.pdf` (box plots per configuration) and `load-vs-work.pdf` (per instance,
+against the baseline) separate the servers' average load, server CPU seconds / execution time in cores, from
+their total work, server CPU seconds: a configuration that ends sooner can do less work at a higher load.
+`load.csv` also has the peak load (each server component's highest 50 ms sample, summed); it is left out of
+the figures as the components hit their two-core limit in nearly every run. It reads FedShop's `query-executions.csv` and SolidBench's raw JSON; SolidBench
 has no reference answer, so there the row count most configurations agree on is used.
 
 ```bash
@@ -90,7 +109,7 @@ E=data-<name>/extracted/query-results-raw
 ```
 
 Configuration names are fixed (they set the colours): traversal only, default join;
-traversal only; pattern-only; derived full; final configuration.
+traversal only; pattern-only; derived full; final configuration; FedX.
 
 `headline-updated.pdf` (added 2026-12-02) is the lead figure with line and band made from
 the same curves. In `headline.pdf` the line is the median over instances of per-instance
@@ -128,6 +147,39 @@ the geometric mean of the per-instance speedups, so the arrows have the length o
 are labelled with; the band is the lowest to highest of the per-repetition curves. Levels an
 execution never reached count at the timeout (`--timeout-ms`), and a gain is labelled "≥" when
 the baseline missed the level somewhere. The time axis ends just after the last curve.
+
+### Query classes
+
+`classes.py` (same `--config` as `headline.py`, `--baseline` required) splits the instances into
+*slower*, *no benefit* and *faster* per configuration against the baseline, by result arrival
+rate: reference rows / time from the query's start to the row completing the answer, geometric
+mean over repetitions; ±10% (`--threshold`) is no benefit. The numerator is the reference, not the
+rows delivered, so a run that sends a few rows and stalls does not get a high rate; a run that never
+completes the answer counts at the timeout (rate is an upper bound), and an instance whose bound
+does not settle its class is *undetermined*. A run with the whole answer that does not terminate is
+not censored. With equal references the rate ratio equals the paired speedup to the whole answer.
+`class-rates-<config>.pdf` has box plots per class of both rates and of their ratio,
+`class-by-template.pdf` the class counts per template, `classes.md` the tables.
+
+### Scaling
+
+`scaling.py` compares one configuration (`--hero`) with `--baseline` along a sweep (pod size, number
+of pods) laid out as `<prefix><value>/combination_<i>/query-executions.csv`; `--config "name=<i>"`
+maps names to combinations, `--variable` names the x-axis. Each point regenerates the workload, so an
+instance is not the same query at the next point: everything is computed within a point and only
+compared across points (per template where a line is followed). `scaling.pdf`: the paired speedups to the
+first 10%, half and whole answer, with 95% bootstrap intervals (the geometric mean times per configuration
+are in `summary.md`). `scaling-classes.pdf`: the classes of `classes.py` per point.
+`scaling-class-rates.pdf`: per class, both configurations' result arrival rates and their ratio along the
+sweep (as `class-rates-*.pdf`; the class is set per point, so each box holds that point's instances).
+An instance is *undetermined* when neither run completes the answer (both censored): at pod size 4× three
+q08 instances end within the timeout with 3-7 of 16-18 reference rows in both configurations.
+`scaling-templates.pdf`: per template its geometric mean rate ratio along the sweep, coloured by its
+class at `--reference-point`.
+
+    python scaling.py --sweep data-fedshop-pod-size-2026-12-05/raw --variable "Pod size" \
+        --config "pattern-only=1" --config "derived full=2" --baseline pattern-only --hero "derived full" \
+        --out-dir output-fedshop-pod-size-2026-12-05/scaling
 
 ## Adding an engine
 

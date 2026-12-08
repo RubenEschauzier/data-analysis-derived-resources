@@ -26,8 +26,9 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from analysis.correctness import to_markdown
-from analysis.headline import (HERO, Configuration, arrival_curves, baseline_times, cost_ratios, cost_summary,
-                               fill_reference_rows, has_cpu, load_executions, plot_cost,
+from analysis.load import instance_load, load_ratios, load_summary, plot_load, plot_load_vs_work
+from analysis.headline import (HERO, arrival_curves, baseline_times, cost_ratios, cost_summary,
+                               cost_milestones, has_cpu, load_configurations, plot_cost, plot_cost_milestones,
                                milestone_times, paired_speedups, plot_arrival, plot_headline, plot_milestones,
                                plot_speedups, repetition_curves, summarize, LEVELS, baseline_scale,
                                level_curve_on_grid, workload_arrival)
@@ -56,11 +57,7 @@ def main() -> None:
     parser.add_argument("--title", default=None)
     args = parser.parse_args()
 
-    configs = []
-    for spec in args.config:
-        name, _, path = spec.partition("=")
-        configs.append(Configuration(name, load_executions(Path(path))))
-    configs = fill_reference_rows(configs)
+    configs = load_configurations(args.config)
     by_name = {c.name: c for c in configs}
     baseline_name = args.baseline or (DEFAULT_BASELINE if DEFAULT_BASELINE in by_name else configs[0].name)
     baseline = by_name[baseline_name]
@@ -132,12 +129,31 @@ def main() -> None:
         plot_cost(configs, cost, per_instance, args.out_dir / "cost", baseline_name, hero)
         per_instance.to_csv(args.out_dir / "cost-per-instance.csv", index=False)
         cost.to_csv(args.out_dir / "cost.csv", index=False)
+        if hero != baseline_name:
+            per_milestone = cost_milestones(baseline, by_name[hero], args.timeout_ms)
+            plot_cost_milestones(per_milestone, args.out_dir / "cost-milestones", baseline_name, hero)
+            per_milestone.to_csv(args.out_dir / "cost-milestones.csv", index=False)
+        loads = {c.name: instance_load(c, args.timeout_ms) for c in sorted(configs, key=lambda c: c.name != baseline_name)}
+        load_per_instance = pd.concat([load_ratios(loads[baseline_name], frame, name)
+                                       for name, frame in loads.items() if name != baseline_name], ignore_index=True)
+        load = load_summary(loads, load_per_instance)
+        plot_load(loads, args.out_dir / "load", baseline_name, hero)
+        plot_load_vs_work(load_per_instance, args.out_dir / "load-vs-work", baseline_name, hero)
+        load_per_instance.to_csv(args.out_dir / "load-per-instance.csv", index=False)
+        load.to_csv(args.out_dir / "load.csv", index=False)
         cost_report = [f"## CPU time against speedup, vs {baseline_name}", "",
                        f"Instances where no configuration timed out ({cost['instances'].iloc[0]}). Ratios are "
-                       f"configuration / {baseline_name} per instance (CPU: engine + Solid server; speedup: "
+                       f"configuration / {baseline_name} per instance (CPU: engine + servers; speedup: "
                        f"{baseline_name}'s time / the configuration's), geometric means, with the lowest and "
                        "highest over repetitions. Totals are CPU seconds summed over those instances.", "",
-                       to_markdown(cost.round(3)), ""]
+                       to_markdown(cost.round(3)), "",
+                       f"## Server load against server work, vs {baseline_name}", "",
+                       "Per instance, geometric means over repetitions: average load = server CPU s / execution time "
+                       "(cores); peak load = the sum of each server component's highest 50 ms CPU sample (cores, an "
+                       "upper bound of the combined peak); total work = server CPU s. Geometric means over all "
+                       f"instances; `_ratio` is per instance against {baseline_name}, `_higher` counts instances above "
+                       "it. Timed-out runs are measured up to the timeout.", "",
+                       to_markdown(load.round(3)), ""]
     else:
         print("no per-run server CPU in the input: the CPU figure is left out")
 

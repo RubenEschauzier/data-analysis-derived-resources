@@ -36,7 +36,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import patheffects
 from matplotlib.transforms import Bbox
-from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
+from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter, NullLocator
 import numpy as np
 import pandas as pd
 
@@ -56,7 +56,12 @@ SLOTS = {
     "final configuration": 2,
     "traversal only": 3,
     "traversal only, default join": 4,
+    "FedX": 5,
 }
+
+
+# FedShop's server components: CSS and the SPARQL endpoints, each pinned to its own cores
+FEDSHOP_SERVERS = ("css", "knownEndpoints", "discoveredEndpoints")
 
 
 @dataclass(frozen=True)
@@ -87,11 +92,21 @@ def load_executions(path: Path) -> pd.DataFrame:
         df["delivered"] = pd.to_numeric(df["results"], errors="coerce").fillna(0).astype(int)
         df["reference_rows"] = -1
         df["arrivals"] = df["timestamps"].apply(lambda ts: sorted(float(t) for t in ts or []))
-        # CPU time of the Solid server and of the engine (jbr's "endpoint"), ms
-        for column, raw in (("server_cpu_ms", "serverCpuTime"), ("client_cpu_ms", "endpointCpuTime")):
-            df[column] = pd.to_numeric(df[raw], errors="coerce") if raw in df else math.nan
+        # CPU time of the servers and of the engine, ms. SolidBench: the Solid server and the engine (jbr's
+        # "endpoint"); FedShop: CSS plus the SPARQL endpoints, and the engine (its proxy only measures, so is left out).
+        # FedShop also records each component's peak, its highest CPU use over one 50 ms sample (100 = one core):
+        # `server_peak_cores` sums them, an upper bound of the servers' combined peak as they need not peak together
+        df["server_peak_cores"] = math.nan
+        if "engineCpuSeconds" in df:
+            number = lambda column: pd.to_numeric(df[column], errors="coerce")
+            df["client_cpu_ms"] = number("engineCpuSeconds") * 1000
+            df["server_cpu_ms"] = sum(number(f"{server}CpuSeconds") for server in FEDSHOP_SERVERS) * 1000
+            df["server_peak_cores"] = sum(number(f"{server}CpuMax") for server in FEDSHOP_SERVERS) / 100
+        else:
+            for column, raw in (("server_cpu_ms", "serverCpuTime"), ("client_cpu_ms", "endpointCpuTime")):
+                df[column] = pd.to_numeric(df[raw], errors="coerce") if raw in df else math.nan
         return df[["name", "id", "instance", "time_ms", "reference_rows", "arrivals", "delivered",
-                   "server_cpu_ms", "client_cpu_ms"]]
+                   "server_cpu_ms", "client_cpu_ms", "server_peak_cores"]]
     df = pd.read_csv(path, sep=";", dtype={"id": str}, keep_default_na=False)
     df["instance"] = df["name"] + "#" + df["id"]
     df["time_ms"] = pd.to_numeric(df["time"], errors="coerce")
@@ -99,6 +114,15 @@ def load_executions(path: Path) -> pd.DataFrame:
     df["arrivals"] = df["timestamps"].apply(
         lambda s: sorted(float(t) for t in str(s).split()) if str(s).strip() else [])
     return df[["name", "id", "instance", "time_ms", "reference_rows", "arrivals"]]
+
+
+def load_configurations(specs: list[str]) -> list[Configuration]:
+    """Configurations from `NAME=PATH` specs, with reference answers filled in where the input has none."""
+    configs = []
+    for spec in specs:
+        name, _, path = spec.partition("=")
+        configs.append(Configuration(name, load_executions(Path(path))))
+    return fill_reference_rows(configs)
 
 
 def fill_reference_rows(configs: list[Configuration]) -> list[Configuration]:
@@ -140,17 +164,17 @@ def baseline_times(baseline: pd.DataFrame) -> pd.Series:
     return baseline.groupby("instance")["time_ms"].median()
 
 
-def arrival_curves(config: Configuration, baseline_ms: pd.Series) -> pd.DataFrame:
-    """Per instance, the median share over replications at every point of GRID."""
+def arrival_curves(config: Configuration, baseline_ms: pd.Series, grid: np.ndarray = GRID) -> pd.DataFrame:
+    """Per instance, the median share over replications at every point of `grid` (times `baseline_ms`)."""
     curves = {}
     for instance, runs in config.executions.groupby("instance"):
         reference = int(runs["reference_rows"].iloc[0])
         if reference == 0 or instance not in baseline_ms.index:
             continue
-        times = GRID * baseline_ms[instance]
+        times = grid * baseline_ms[instance]
         shares = np.vstack([_share(a, reference, times) for a in runs["arrivals"]])
         curves[instance] = np.median(shares, axis=0)
-    return pd.DataFrame(curves, index=GRID)
+    return pd.DataFrame(curves, index=grid)
 
 
 def repetition_curves(config: Configuration, baseline_ms: pd.Series) -> np.ndarray:
@@ -271,6 +295,12 @@ def instance_milestones(config: Configuration, timeout_ms: float) -> pd.DataFram
     return pd.DataFrame.from_dict(rows, orient="index")
 
 
+def censoring_kind(baseline_censored: pd.Series, config_censored: pd.Series) -> np.ndarray:
+    """What a per-instance speedup is: exact, a lower bound (only the baseline censored), an upper bound or censored."""
+    return np.select([~baseline_censored & ~config_censored, baseline_censored & ~config_censored,
+                      ~baseline_censored & config_censored], ["exact", "lower bound", "upper bound"], "censored")
+
+
 def paired_speedups(baseline: Configuration, config: Configuration, timeout_ms: float,
                     resamples: int = 2000, seed: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Per milestone, the geometric mean over instances of baseline time / configuration time.
@@ -309,7 +339,7 @@ def paired_speedups(baseline: Configuration, config: Configuration, timeout_ms: 
         per_instance.append(pd.DataFrame({
             "configuration": config.name, "milestone": label, "instance": shared, "template": base["template"],
             "baseline_ms": base[level], "configuration_ms": conf[level], "speedup": ratio,
-            "kind": np.select([both, only_base, only_conf], ["exact", "lower bound", "upper bound"], "censored"),
+            "kind": censoring_kind(base[f"censored_{level}"], conf[f"censored_{level}"]),
         }))
     return pd.DataFrame(rows), pd.concat(per_instance, ignore_index=True)
 
@@ -371,7 +401,7 @@ def plot_speedups(per_instance: pd.DataFrame, summary: pd.DataFrame, out: Path, 
     """
     shown = [("first result", "#1449c2", "solid"), ("half the answer", "#6d97df", (0, (4.5, 1.6))),
              ("whole answer", "#2b2b2b", (0, (1.2, 1.4)))]
-    with plt.rc_context(_headline_rc()):
+    with plt.rc_context(headline_rc()):
         fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.15))
         ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
         ax.set_axisbelow(True)
@@ -406,7 +436,7 @@ def plot_speedups(per_instance: pd.DataFrame, summary: pd.DataFrame, out: Path, 
         legend.set_title(f"{config}, per instance", prop={"weight": "semibold", "size": 7})
         legend._legend_box.align = "left"
         fig.tight_layout(pad=0.25)
-        _save(fig, out)
+        save_figure(fig, out)
 
 
 # ---- Paper style -------------------------------------------------------------------------------
@@ -443,7 +473,7 @@ PAPER_RC = {
 }
 
 
-def _save(fig, out: Path) -> None:
+def save_figure(fig, out: Path) -> None:
     """Vector PDF for the paper, PNG for a quick look."""
     fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight", pad_inches=0.02)
     fig.savefig(out.with_suffix(".png"), dpi=300, bbox_inches="tight", pad_inches=0.02)
@@ -533,7 +563,7 @@ def plot_arrival(configs: list[Configuration], curves: dict[str, pd.DataFrame], 
         fig.legend(*ax.get_legend_handles_labels(), loc="lower center", bbox_to_anchor=(0.5, 1.0),
                    ncol=3 if len(ordered) > 4 else len(ordered), borderaxespad=0.2)
         fig.tight_layout(pad=0.2)
-        _save(fig, out)
+        save_figure(fig, out)
 
 
 def plot_milestones(baseline: Configuration, others: list[Configuration], times: dict[str, pd.DataFrame],
@@ -576,7 +606,7 @@ def plot_milestones(baseline: Configuration, others: list[Configuration], times:
         axes[0].legend(loc="upper left", borderaxespad=0.4, handletextpad=0.2, markerscale=1.4,
                        frameon=True, framealpha=0.9, edgecolor="none", fancybox=False)
         fig.tight_layout(pad=0.2, w_pad=1.2)
-        _save(fig, out)
+        save_figure(fig, out)
     return pd.DataFrame(table)
 
 
@@ -596,7 +626,13 @@ BASELINE_STYLE = ("#2b2b2b", "solid", 1.3)
 HEADLINE_INK, HEADLINE_MUTED, HEADLINE_RULE = "#222222", "#6e6e6e", "#e6e6e6"
 
 
-def _headline_rc() -> dict:
+def line_style(name: str, baseline: str, hero: str = HERO) -> tuple:
+    """Colour, dash and width of a configuration in the headline style: the baseline dark, the hero in the accent."""
+    return BASELINE_STYLE if name == baseline else HEADLINE_STYLE[HERO] if name == hero \
+        else HEADLINE_STYLE.get(name, ("#9a9a9a", "solid", 1.2))
+
+
+def headline_rc() -> dict:
     from matplotlib import font_manager
     names = {f.name for f in font_manager.fontManager.ttflist}
     family = "Inter" if "Inter" in names else "sans-serif"
@@ -648,13 +684,12 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
     order = [baseline] + [c.name for c in sorted(configs, key=lambda c: c.slot) if c.name not in (baseline, hero)] \
         + ([hero] if hero in medians and hero != baseline else [])
 
-    with plt.rc_context(_headline_rc()):
+    with plt.rc_context(headline_rc()):
         fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.15))
         ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
         ax.set_axisbelow(True)
         for name in order:
-            color, dash, width = (BASELINE_STYLE if name == baseline else HEADLINE_STYLE[HERO] if name == hero
-                                  else HEADLINE_STYLE.get(name, ("#9a9a9a", "solid", 1.2)))
+            color, dash, width = line_style(name, baseline, hero)
             # Each line stops where its answer is complete, marked with a dot
             end = crossing(GRID, medians[name].to_numpy(), 1.0)
             shown = GRID <= (end if end <= right else GRID[-1])
@@ -753,7 +788,7 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
             if text.get_text() == hero:
                 text.set_fontweight("semibold")
         fig.tight_layout(pad=0.25)
-        _save(fig, out)
+        save_figure(fig, out)
 
 
 # ---- CPU cost against speedup ----------------------------------------------------------------------
@@ -800,8 +835,9 @@ def cost_ratios(configs: list[Configuration], baseline: str, timeout_ms: float) 
     return ratios(medians, ["instance"]), ratios(per_repetition, ["instance", "repetition"])
 
 
-def _geomean(values: pd.Series) -> float:
-    return float(np.exp(np.log(values).mean()))
+def geomean(values: pd.Series) -> float:
+    """Geometric mean, NaN when empty."""
+    return float(np.exp(np.log(values).mean())) if len(values) else math.nan
 
 
 def cost_summary(per_instance: pd.DataFrame, per_repetition: pd.DataFrame) -> pd.DataFrame:
@@ -811,8 +847,8 @@ def cost_summary(per_instance: pd.DataFrame, per_repetition: pd.DataFrame) -> pd
         reps = per_repetition[per_repetition["configuration"] == name].groupby("repetition")
         row = {"configuration": name, "instances": len(frame)}
         for column in ("speedup", "cpu_ratio", "server_ratio", "client_ratio"):
-            row[column] = _geomean(frame[column])
-            by_rep = reps[column].apply(_geomean)
+            row[column] = geomean(frame[column])
+            by_rep = reps[column].apply(geomean)
             row[f"{column}_low"], row[f"{column}_high"] = float(by_rep.min()), float(by_rep.max())
         row["faster_and_cheaper"] = int(((frame["speedup"] > 1) & (frame["cpu_ratio"] < 1)).sum())
         row["server_cpu_s_total"] = float(frame["server_cpu_s"].sum())
@@ -821,8 +857,12 @@ def cost_summary(per_instance: pd.DataFrame, per_repetition: pd.DataFrame) -> pd
     return pd.DataFrame(rows)
 
 
-def _ratio_axes(ax, values: np.ndarray, quadrant_label: bool = True) -> None:
-    """Square log-log axes around 1 that hold `values`, the quadrant to aim for shaded."""
+def ratio_axes(ax, values: np.ndarray, quadrant_label: bool = True, diagonal_label: bool = True,
+               shaded: str = "upper") -> None:
+    """Square log-log axes around 1 that hold `values`, the quadrant to aim for shaded.
+
+    @param shaded  Which left quadrant is the one to aim for: "upper" (faster) or "lower" (lower load).
+    """
     span = max(np.abs(np.log10(values)).max() * 1.18, np.log10(3))
     low, high = 10 ** -span, 10 ** span
     ax.set_xscale("log")
@@ -831,7 +871,7 @@ def _ratio_axes(ax, values: np.ndarray, quadrant_label: bool = True) -> None:
     ax.set_ylim(low, high)
     ax.set_aspect("equal")
     # Decades when the range is wide, doublings when it is narrow: always evenly spaced on the log axis
-    steps = [10.0 ** k for k in range(-3, 4)] if span > np.log10(5) else [2.0 ** k for k in range(-4, 5)]
+    steps = [10.0 ** k for k in range(-3, 4)] if span >= 1 else [2.0 ** k for k in range(-4, 5)]
     ticks = [t for t in steps if low <= t <= high]
     if len(ticks) > 4:  # a narrow panel fits three labels: every other step, centred on 1
         ticks = [t for t in ticks if round(math.log(t, steps[4] / steps[3])) % 2 == 0]
@@ -842,16 +882,65 @@ def _ratio_axes(ax, values: np.ndarray, quadrant_label: bool = True) -> None:
     ax.tick_params(which="minor", length=0)
     ax.tick_params(axis="y", which="major", length=2.5)
     ax.spines["left"].set_visible(True)
-    ax.add_patch(plt.Rectangle((low, 1), 1 - low, high - 1, color="#eef3fc", zorder=0, linewidth=0))
+    bottom, height = (1, high - 1) if shaded == "upper" else (low, 1 - low)
+    ax.add_patch(plt.Rectangle((low, bottom), 1 - low, height, color="#eef3fc", zorder=0, linewidth=0))
     ax.axhline(1, color=HEADLINE_RULE, linewidth=0.8, zorder=1)
     ax.axvline(1, color=HEADLINE_RULE, linewidth=0.8, zorder=1)
     ax.plot([low, high], [low, high], color=HEADLINE_MUTED, linewidth=0.6, linestyle=(0, (2, 2)), zorder=1)
     if quadrant_label:
         ax.text(1 / 1.1, high / 1.15, "faster,\nless CPU", ha="right", va="top", fontsize=5.8, color="#4a6fb5",
                 linespacing=1.1)
+    if not diagonal_label:
+        return
     # Along the diagonal's lower end, where the configurations worth having never are
     ax.text(low * 1.5, low * 1.5 / 1.3, "speedup = extra CPU", rotation=45, rotation_mode="anchor",
             ha="left", va="top", fontsize=5.3, color=HEADLINE_MUTED)
+
+
+def label_quadrants(ax, cpu_ratio: pd.Series, y_ratio: pd.Series, y_words: tuple[str, str]) -> None:
+    """Write in each corner of ratio axes how many points lie in that quadrant around (1, 1).
+
+    @param y_words  What lies above and below 1 on the y-axis, e.g. ("faster", "slower").
+    """
+    low, high = ax.get_xlim()
+    above, cheaper = y_ratio > 1, cpu_ratio < 1
+    for count, words, x, y, ha, va in (
+            ((above & cheaper).sum(), f"{y_words[0]}, less CPU", low * 1.12, high / 1.12, "left", "top"),
+            ((above & ~cheaper).sum(), f"{y_words[0]}, more CPU", high / 1.12, high / 1.12, "right", "top"),
+            ((~above & cheaper).sum(), f"{y_words[1]}, less CPU", low * 1.12, low * 1.12, "left", "bottom"),
+            ((~above & ~cheaper).sum(), f"{y_words[1]}, more CPU", high / 1.12, low * 1.12, "right", "bottom")):
+        ax.text(x, y, f"{count} {words}".replace(", ", ",\n"), ha=ha, va=va, fontsize=5.6, color=HEADLINE_MUTED,
+                zorder=5, linespacing=1.1, path_effects=[patheffects.withStroke(linewidth=2.2, foreground="white")])
+
+
+def log_y_axis(ax, values: np.ndarray, unit: str) -> None:
+    """A log y-axis around `values`, ticked at decades (or doublings when narrow)."""
+    low, high = float(np.min(values)) / 1.6, float(np.max(values)) * 1.6
+    ax.set_yscale("log")
+    ax.set_ylim(low, high)
+    narrow = high / low < 30
+    steps = [2.0 ** k for k in range(-12, 13)] if narrow else [10.0 ** k for k in range(-6, 7)]
+    ax.yaxis.set_major_locator(FixedLocator([t for t in steps if low <= t <= high]))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}{unit}"))
+    ax.yaxis.set_minor_locator(NullLocator())
+    ax.yaxis.set_minor_formatter(NullFormatter())
+
+
+def draw_boxes(ax, groups: list[np.ndarray], censored: list[np.ndarray], positions: list[float], colors: list[str],
+           width: float, seed: int = 0) -> None:
+    """Box plots with every instance drawn over its box; censored instances (bounds) hollow."""
+    rng = np.random.default_rng(seed)
+    parts = ax.boxplot(groups, positions=positions, widths=width, whis=(0, 100), patch_artist=True,
+                       showfliers=False, manage_ticks=False)
+    for index, color in enumerate(colors):
+        parts["boxes"][index].set(facecolor=color, alpha=0.18, edgecolor=color, linewidth=0.8)
+        parts["medians"][index].set(color=color, linewidth=1.6)
+        for line in parts["whiskers"][2 * index:2 * index + 2] + parts["caps"][2 * index:2 * index + 2]:
+            line.set(color=color, linewidth=0.7)
+    for values, bounds, position, color in zip(groups, censored, positions, colors):
+        x = position + rng.uniform(-width * 0.32, width * 0.32, len(values))
+        ax.scatter(x[~bounds], values[~bounds], s=7, color=color, edgecolor="white", linewidth=0.3, zorder=4)
+        ax.scatter(x[bounds], values[bounds], s=7, facecolor="white", edgecolor=color, linewidth=0.6, zorder=4)
 
 
 def plot_cost(configs: list[Configuration], summary: pd.DataFrame, per_instance: pd.DataFrame, out: Path,
@@ -859,20 +948,19 @@ def plot_cost(configs: list[Configuration], summary: pd.DataFrame, per_instance:
     """Speedup against CPU cost: (a) every configuration, (b) the hero per instance.
 
     Both axes are ratios to the baseline on log scales. Left of 1 uses less CPU (engine plus
-    Solid server), above 1 is faster; on the diagonal the speedup equals the extra CPU spent.
+    servers), above 1 is faster; on the diagonal the speedup equals the extra CPU spent.
     """
     from matplotlib.lines import Line2D
     slots = {c.name: c.slot for c in configs}
-    styles = {name: (BASELINE_STYLE if name == baseline else HEADLINE_STYLE[HERO] if name == hero
-                     else HEADLINE_STYLE.get(name, ("#9a9a9a", "solid", 1.2))) for name in slots}
+    styles = {name: line_style(name, baseline, hero) for name in slots}
     mine = per_instance[per_instance["configuration"] == hero]
 
-    with plt.rc_context(_headline_rc()):
+    with plt.rc_context(headline_rc()):
         fig, axes = plt.subplots(1, 2, figsize=(COLUMN_IN, 1.9))
 
         # (a) every configuration: geometric mean over instances, bars the range over repetitions
         ax = axes[0]
-        _ratio_axes(ax, summary[["cpu_ratio_low", "cpu_ratio_high", "speedup_low", "speedup_high"]].to_numpy())
+        ratio_axes(ax, summary[["cpu_ratio_low", "cpu_ratio_high", "speedup_low", "speedup_high"]].to_numpy())
         handles = []
         for _, row in summary.sort_values("configuration", key=lambda c: c.map(slots)).iterrows():
             name = row["configuration"]
@@ -890,7 +978,7 @@ def plot_cost(configs: list[Configuration], summary: pd.DataFrame, per_instance:
 
         # (b) the hero, one point per instance
         ax = axes[1]
-        _ratio_axes(ax, mine[["cpu_ratio", "speedup"]].to_numpy(), quadrant_label=False)
+        ratio_axes(ax, mine[["cpu_ratio", "speedup"]].to_numpy(), quadrant_label=False)
         ax.scatter(mine["cpu_ratio"], mine["speedup"], s=8, facecolor="none", edgecolor=styles[hero][0],
                    linewidth=0.6, zorder=3)
         share = int(((mine["speedup"] > 1) & (mine["cpu_ratio"] < 1)).sum())
@@ -904,4 +992,65 @@ def plot_cost(configs: list[Configuration], summary: pd.DataFrame, per_instance:
         fig.legend(handles=handles[::-1], loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False, ncol=2,
                    handletextpad=0.2, columnspacing=1.2, borderaxespad=0.0)
         fig.tight_layout(pad=0.25, w_pad=1.0)
-        _save(fig, out)
+        save_figure(fig, out)
+
+
+COST_MILESTONES = ((0.1, "first 10%"), (0.5, "half the answer"), (1.0, "whole answer"))
+
+
+def cost_milestones(baseline: Configuration, config: Configuration, timeout_ms: float) -> pd.DataFrame:
+    """Per instance and milestone of COST_MILESTONES, the speedup and the CPU ratio against the baseline.
+
+    Both are geometric means over repetitions (time: see `instance_milestones`; CPU: engine plus servers).
+    `timed_out` marks instances where some repetition of either configuration hit the timeout: its CPU is
+    what was spent until then, and `kind` says whether the speedup is exact or a bound.
+    """
+    base, conf = instance_milestones(baseline, timeout_ms), instance_milestones(config, timeout_ms)
+    shared = base.index.intersection(conf.index)
+    base, conf = base.loc[shared], conf.loc[shared]
+    cpu = {c.name: (c.executions["server_cpu_ms"] + c.executions["client_cpu_ms"]).groupby(c.executions["instance"])
+           .apply(geomean).reindex(shared) for c in (baseline, config)}
+    return pd.concat([pd.DataFrame({
+        "configuration": config.name, "instance": shared, "template": base["template"].to_numpy(),
+        "milestone": label, "speedup": (base[level] / conf[level]).to_numpy(),
+        "kind": censoring_kind(base[f"censored_{level}"], conf[f"censored_{level}"]),
+        "cpu_ratio": (cpu[config.name] / cpu[baseline.name]).to_numpy(),
+        "timed_out": (base["censored_end"] | conf["censored_end"]).to_numpy(),
+    }) for level, label in COST_MILESTONES], ignore_index=True)
+
+
+def plot_cost_milestones(per_instance: pd.DataFrame, out: Path, baseline: str, config: str) -> None:
+    """Per instance, the speedup to the first 10%, half and the whole answer against CPU time, both against the baseline.
+
+    One panel per milestone on shared log-log axes; each quadrant is labelled with its instance count.
+    Hollow points involve a timeout: their CPU is spent up to it, and the speedup may be a bound. Titles give
+    the geometric mean over exact speedups, as `paired_speedups` does.
+    """
+    from matplotlib.lines import Line2D
+    color = line_style(config, baseline, config)[0]
+    values = per_instance[["cpu_ratio", "speedup"]].to_numpy()
+    with plt.rc_context(headline_rc()):
+        fig, axes = plt.subplots(1, len(COST_MILESTONES), figsize=(TEXT_IN, 2.55))
+        for index, (ax, (_, label)) in enumerate(zip(axes, COST_MILESTONES)):
+            rows = per_instance[per_instance["milestone"] == label]
+            ratio_axes(ax, values, quadrant_label=False, diagonal_label=False)
+            clean = (rows["kind"] == "exact") & ~rows["timed_out"]
+            ax.scatter(rows.loc[clean, "cpu_ratio"], rows.loc[clean, "speedup"], s=9, color=color,
+                       edgecolor="white", linewidth=0.3, zorder=3)
+            ax.scatter(rows.loc[~clean, "cpu_ratio"], rows.loc[~clean, "speedup"], s=9, facecolor="white",
+                       edgecolor=color, linewidth=0.6, zorder=3)
+            label_quadrants(ax, rows["cpu_ratio"], rows["speedup"], ("faster", "slower"))
+            ax.set_title(f"({chr(ord('a') + index)}) {label.capitalize()}: "
+                         f"{geomean(rows.loc[rows['kind'] == 'exact', 'speedup']):.2f}× (geo. mean)",
+                         fontsize=7, loc="left", pad=3)
+            ax.set_xlabel(f"CPU time, relative to {baseline}", labelpad=2)
+        axes[0].set_ylabel(f"Sooner than {baseline}", labelpad=2)
+        fig.legend(handles=[
+            Line2D([], [], linestyle="none", marker="o", markersize=3.5, color=color, markeredgecolor="white",
+                   label=f"{config}, one point per instance"),
+            Line2D([], [], linestyle="none", marker="o", markersize=3.5, markerfacecolor="white",
+                   markeredgecolor=color, label="a repetition timed out (CPU until the timeout, speedup may be a bound)")],
+            loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False, ncol=2, handletextpad=0.2,
+            columnspacing=1.6, borderaxespad=0.0)
+        fig.tight_layout(pad=0.25, w_pad=1.2)
+        save_figure(fig, out)
