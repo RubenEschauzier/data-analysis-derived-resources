@@ -1,8 +1,8 @@
 """Divide query instances into slower, no benefit and faster against a baseline, by result arrival rate.
 
 Takes the configurations as headline.py does (`--config "name=path"`), classifies every configuration
-other than --baseline per instance (see analysis.classes) and writes, into --out-dir, a box-plot figure
-per configuration, a per-template class count, and the tables behind them.
+other than --baseline per instance (see analysis.classes) and writes, into --out-dir, two box-plot figures
+per configuration (class-rates-*: both arrival rates per class; class-ratios-*: the rate ratio), a per-template class count, and the tables behind them.
 
   python classes.py --out-dir output-<run>/classes --baseline "traversal only" \\
       --config "traversal only=<E>-adaptive-only.json" --config "derived full=<E>-derived.json"
@@ -44,8 +44,9 @@ def main() -> None:
                             for name, config in configs.items() if name != args.baseline], ignore_index=True)
     summary = class_summary(classified)
     for name in classified["configuration"].unique():
-        plot_class_rates(classified, name, args.baseline,
-                         args.out_dir / f"class-rates-{name.replace(' ', '-').replace(',', '')}", args.threshold)
+        slug = name.replace(' ', '-').replace(',', '')
+        plot_class_rates(classified, name, args.baseline, args.out_dir / f"class-rates-{slug}",
+                         args.out_dir / f"class-ratios-{slug}", args.threshold)
     plot_class_by_template(classified, args.out_dir / "class-by-template")
     classified.to_csv(args.out_dir / "classes-per-instance.csv", index=False)
     summary.to_csv(args.out_dir / "classes.csv", index=False)

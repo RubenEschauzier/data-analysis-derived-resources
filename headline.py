@@ -11,7 +11,7 @@ CSV, and a short markdown summary into --out-dir.
       --config "traversal only=<run>/combination_3/query-executions.csv" \\
       --config "pattern-only=<run>/combination_1/query-executions.csv" \\
       --config "derived full=<run>/combination_0/query-executions.csv" \\
-      --config "final configuration=<run>/combination_2/query-executions.csv"
+      --config "composite-sources=<run>/combination_2/query-executions.csv"
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from analysis.correctness import to_markdown
-from analysis.load import instance_load, load_ratios, load_summary, plot_load, plot_load_vs_work
+from analysis.load import instance_load, load_ratios, load_summary, plot_load, plot_load_panels, plot_load_vs_work
 from analysis.headline import (HERO, Configuration, NoUntimedInstances, arrival_curves, baseline_times, cost_ratios, cost_summary,
                                has_requests, plot_requests, request_ratios, request_summary,
                                cost_milestones, has_cpu, load_configurations, plot_cost, plot_cost_milestones,
@@ -35,7 +35,7 @@ from analysis.headline import (HERO, Configuration, NoUntimedInstances, arrival_
                                level_curve_on_grid, workload_arrival)
 
 DEFAULT_BASELINE = "traversal only, default join"
-DEFAULT_SCATTER = ["pattern-only", "final configuration"]
+DEFAULT_SCATTER = ["pattern-only", "composite-sources"]
 
 
 def main() -> None:
@@ -182,6 +182,7 @@ def render(args: argparse.Namespace, configs: list[Configuration], parser: argpa
                                        for name, frame in loads.items() if name != baseline_name], ignore_index=True)
         load = load_summary(loads, load_per_instance)
         plot_load(loads, args.out_dir / "load", baseline_name, hero)
+        plot_load_panels(loads, args.out_dir / "load", baseline_name, hero)
         plot_load_vs_work(load_per_instance, args.out_dir / "load-vs-work", baseline_name, hero)
         load_per_instance.to_csv(args.out_dir / "load-per-instance.csv", index=False)
         load.to_csv(args.out_dir / "load.csv", index=False)

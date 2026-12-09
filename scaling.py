@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from analysis.classes import CLASSES, THRESHOLD
 from analysis.correctness import to_markdown
-from analysis.scaling import (load_sweep, point_label, use_share_axis, plot_scaling, plot_scaling_class_rates, plot_scaling_classes, plot_template_ratios, scaling_classes,
+from analysis.scaling import (load_sweep, point_label, use_share_axis, plot_scaling, plot_scaling_class_rates, plot_scaling_legend, plot_scaling_panel, plot_scaling_classes, plot_template_ratios, scaling_classes,
                               scaling_speedups, scaling_times, template_ratios)
 
 
@@ -42,6 +42,9 @@ def main() -> None:
                              "timeout (for a baseline that times out on most instances, such as default)")
     parser.add_argument("--threshold", type=float, default=THRESHOLD)
     parser.add_argument("--timeout-ms", type=float, default=180000)
+    parser.add_argument("--panel", action="store_true",
+                        help="also write scaling-panel.pdf, the paper's small panel (a quarter of the text width, "
+                             "lower bound, no legend), and scaling-legend.pdf, the legend of a row of them")
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
 
@@ -58,6 +61,9 @@ def main() -> None:
               .reindex(columns=[c for c in CLASSES if c in set(classified["class"])], fill_value=0).reset_index())
 
     plot_scaling(speedups, args.out_dir / "scaling", args.baseline, args.hero, args.variable, args.lower_bound)
+    if args.panel:
+        plot_scaling_panel(speedups, args.out_dir / "scaling-panel", args.baseline, args.variable)
+        plot_scaling_legend(args.out_dir / "scaling-legend")
     plot_scaling_class_rates(classified, args.out_dir / "scaling-class-rates", args.baseline, args.hero,
                              args.variable, args.threshold)
     plot_scaling_classes(classified, args.out_dir / "scaling-classes", args.baseline, args.hero, args.variable,

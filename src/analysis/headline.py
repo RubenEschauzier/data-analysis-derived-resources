@@ -53,8 +53,10 @@ MILESTONES = (("first", "First row"), ("half", "Half the answer"), ("last", "Who
 SLOTS = {
     "pattern-only": 0,
     "derived full": 1,
-    "final configuration": 2,
+    "composite-sources": 2,
+    "final configuration": 2,  # the old name of composite-sources (renamed 2026-12-09), for older commands
     "traversal only": 3,
+    "traversal-only": 3,  # the paper's spelling (2026-12-09); same slot as "traversal only"
     "traversal only, default join": 4,
     "FedX": 5,
 }
@@ -621,15 +623,16 @@ def plot_milestones(baseline: Configuration, others: list[Configuration], times:
 
 
 # ---- Headline figure -----------------------------------------------------------------------------
-# The single figure the paper leads with. One accent colour for the final configuration, the
+# The single figure the paper leads with. One accent colour for composite-sources, the
 # baseline in near-black, every other configuration in a quieter tone with its own dash, and the
 # two gains that matter written on the plot. Set in Inter so it reads as a figure, not as text.
-HERO = "final configuration"
+HERO = "composite-sources"
 HEADLINE_STYLE = {  # colour, dash, width
     HERO: ("#1449c2", "solid", 2.0),
     "derived full": ("#6d97df", (0, (4.5, 1.6)), 1.3),
     "pattern-only": ("#a3bfe9", (0, (1.2, 1.4)), 1.4),
     "traversal only": ("#9a9a9a", (0, (4.5, 1.6)), 1.3),
+    "traversal-only": ("#9a9a9a", (0, (4.5, 1.6)), 1.3),
     "traversal only, default join": ("#9a9a9a", "solid", 1.3),
 }
 BASELINE_STYLE = ("#2b2b2b", "solid", 1.3)
@@ -695,7 +698,7 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
         + ([hero] if hero in medians and hero != baseline else [])
 
     with plt.rc_context(headline_rc()):
-        fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.15))
+        fig, ax = plt.subplots(figsize=(COLUMN_IN, 1.7))  # 2.15 until 2026-12-09: shorter for the paper's 2x2 figure
         ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
         ax.set_axisbelow(True)
         for name in order:
@@ -756,8 +759,11 @@ def plot_headline(configs: list[Configuration], curves: dict[str, pd.DataFrame],
                                                 color=HEADLINE_INK, linewidth=0.7, shrinkA=1.5, shrinkB=1.5))
                 # Above the arrow, except near the top, where there is no room before the legend
                 below = level > 0.85
-                va, words_y, gain_y = ("top", level - 0.1, level - 0.035) if below else \
-                    ("bottom", level + 0.035, level + 0.085)
+                # Offsets in points, so the two lines of a label keep
+                # their spacing whatever the figure's height
+                unit = fig.dpi / 72 / ax.get_window_extent(renderer).height
+                va, words_y, gain_y = ("top", level - 13.5 * unit, level - 4 * unit) if below else \
+                    ("bottom", level + 3.5 * unit, level + 11.5 * unit)
                 best = None
                 for x, ha in (((fast + slow) / 2, "center"), (fast - 0.02, "right"), (slow + 0.02, "left")):
                     texts = [ax.text(x, words_y, words, ha=ha, va=va, fontsize=6, color=HEADLINE_MUTED,

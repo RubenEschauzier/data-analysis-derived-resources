@@ -6,6 +6,8 @@
   static files. This is the other end of the caching continuum: no caching is the best case for an
   endpoint; a plain caching proxy is the best case for static files (endpoints have their own
   methods, such as sub-query caching).
+  Actually the cache should probably be for static files only and then a cache on virtuoso too. 
+  Same size.
 - Default ends at ~2400 ms on some queries with fewer results than derived / stems. Why does it stop
   there instead of running into the timeout?
 - Why do runs miss rows without timing out? E.g. q08 #1, #2 and #4 at pod size 4×: both
@@ -139,10 +141,12 @@ E=data-<name>/extracted/query-results-raw
 ```
 
 Configuration names are fixed (they set the colours): traversal only, default join;
-traversal only; pattern-only; derived full; final configuration; FedX.
+traversal only; pattern-only; derived full; composite-sources; FedX. (`final configuration`, the old name of
+composite-sources, still gets its colour, for older commands.)
 
 A `headline-vs-<x>` output shows only x and the configurations faster than x, so x is the
-slowest line on the graph.
+slowest line on the graph. Exception (2026-12-09): `headline-vs-pattern-only` always includes traversal only too,
+to show where plain traversal ends against pattern-only.
 
 **Hard and easy queries (added 2026-12-02).** `--split-by <name>` also writes every figure for
 hard and easy query templates apart, into `<out-dir>/hard` and `<out-dir>/easy`, so the many
@@ -201,7 +205,8 @@ rows delivered, so a run that sends a few rows and stalls does not get a high ra
 completes the answer counts at the timeout (rate is an upper bound), and an instance whose bound
 does not settle its class is *undetermined*. A run with the whole answer that does not terminate is
 not censored. With equal references the rate ratio equals the paired speedup to the whole answer.
-`class-rates-<config>.pdf` has box plots per class of both rates and of their ratio,
+`class-rates-<config>.pdf` has box plots per class of both rates, `class-ratios-<config>.pdf` of their ratio
+(two separate figures since 2026-12-09; they were panels (a) and (b) of `class-rates-<config>.pdf`),
 `class-by-template.pdf` the class counts per template, `classes.md` the tables.
 
 ### Query structure
@@ -249,6 +254,76 @@ A sweep of shares (the fraction of publishers with an endpoint, 0 to 1) takes `-
 x axis in percent that includes 0, instead of the log axis in × that pod size and number of pods use. *Why:* the
 log axis dropped the point at 0 (matplotlib ignores a non-positive limit) and labelled shares as "0.25×".
 
+### Changes of 2026-12-09
+
+* `scaling.py --panel` also writes `scaling-panel.pdf` (`plot_scaling_panel`: a quarter of the text width, the lower
+  bound `at_least`, y range fixed at 0.85-2.8× so four panels compare, shares as plain percentages with "(%)" on the
+  axis label, no legend) and `scaling-legend.pdf` (`plot_scaling_legend`: the milestones as one row a text width
+  wide). The paper's scaling figure is four of these in a row (pod size, number of pods, endpoint fraction against
+  pattern-only and against traversal-only) under one legend. The pod-size and number-of-pods folders were regenerated
+  with combination 2 named composite-sources and the axes named "Store size" and "Number of stores" (the paper's
+  words); the endpoint-fraction folders with "Endpoints" and, against traversal only, the baseline named
+  traversal-only. Numbers unchanged. *Why:* the paper is two-column, and at 4× pods pattern-only times out on 23 of
+  80 instances (composite-sources on none), so the plain speedup (1.45×, over the 57 instances both complete) hid
+  most of the gain; the lower bound is 1.84×.
+
+* fedshop-full `2026-12-04` headline folders (`headline-vs-default`, `-vs-adaptive-only`, `-vs-pattern-only`) redrawn
+  with the final configuration (combination 2) named **composite-sources** and derived full (combination 0) left out,
+  so the lead figure against traversal only has three lines. *Why:* the paper names the final configuration
+  composite-sources, and derived full is not a configuration it presents. `headline.py` now takes `composite-sources`
+  as the default hero (same colour slot as before); the numbers are unchanged (paired speedups identical to the old
+  final-configuration rows). `headline-vs-pattern-only` also includes traversal only (see the exception under
+Headline figures), so it has three lines as well. Command, per folder with its baseline and the configurations from it upwards:
+
+      E=experiments/fedshop-full/data/2026-12-04/extracted/query-results-raw
+      .venv/bin/python headline.py --out-dir experiments/fedshop-full/output/2026-12-04/headline-vs-adaptive-only \
+          --baseline "traversal only" --split-by pattern-only --config "traversal only=$E-traversal-only.json" \
+          --config "pattern-only=$E-pattern-only.json" --config "composite-sources=$E-final-configuration.json"
+
+* fedshop-full `2026-12-04` classes folders (`classes-vs-default`, `-vs-adaptive-only`, `-vs-pattern-only`) redrawn
+  the same way as the headline folders: combination 2 named composite-sources, derived full left out, and
+  traversal only included in `classes-vs-pattern-only`. `classes.py` now writes the arrival rates per class
+  (`class-rates-<config>`) and the rate ratio per class (`class-ratios-<config>`) as two separate figures, each a column
+  wide; the ±10% band and the hollow-dot bound, which panel (b)'s title explained, are now in the ratio figure's legend.
+  *Why:* the user wanted the two panels as separate figures. The class counts and ratios are unchanged (`classes.csv`
+  rows identical to the old final-configuration rows). Commands as for the headline folders, without `--split-by`.
+* SolidBench `2026-12-04` headline folders (`headline-vs-default`, `-vs-adaptive-only`, `-vs-pattern-only`) redrawn:
+  derived full (combination 0, with extended blocks and bound composites) named composite-sources; the default join left
+  out of vs-adaptive-only and vs-pattern-only (it remains in vs-default, where it is the baseline), traversal only kept
+  in vs-pattern-only; each folder now also has the load panels as separate figures (`load-load.pdf`, `load-cpu-s.pdf`,
+  from `plot_load_panels`) next to the combined `load.pdf`; titles say SolidBench (they said FedShop). *Why:* the user
+  wanted the load panels separate and no default join in the load figure. Numbers unchanged (paired speedups identical
+  to the old derived-full rows; load identical to `paper/headline-vs-pattern-only`). Inputs: `data/2026-12-04/extracted`
+  (`-default`, `-adaptive`, `-adaptive-derived-resources-pattern-only`, `-adaptive-derived-resources`), `--title
+  "SolidBench: ..."`, no split.
+* Endpoint-fraction fraction 1: the final configuration (combination 2) was **rerun** on the axes VM (9 Dec 10:29-12:09,
+  same generation, same overrides, `rerun-c2-fraction1-2026-12-09.sh`) and the rerun replaces the anomalous run in
+  `data/2026-12-04/output-1/combination_2`; the anomalous run is kept in
+  `superseded/data/2026-12-04-fraction1-c2-anomalous/`. Rerun: 234/234 complete (anomalous: 221), sum of times 4,195 s
+  (21,965 s), main Virtuoso 12.9 s CPU per execution (168 s; pattern-only 10 s). So the anomaly below did not
+  recur: it was a fault of that run, cause still unknown. All endpoint-fraction figures regenerated with combination 2
+  named composite-sources: `scaling`, `scaling-vs-traversal-only`, `scaling-vs-default` (commands as in the
+  2026-12-08 entry with `composite-sources=2` and `--hero composite-sources`), `fraction-<x>` for every fraction
+  (new: `fraction-1`; `headline.py --baseline pattern-only` with traversal only from fraction 0, combination 3, as
+  the vs-pattern-only rule asks) and `structure-x<x>` (new: `structure-x1`). Composite-sources vs pattern-only, whole
+  answer: 1.02/0.99/0.99/1.10/**1.21×** at 0/0.25/0.5/0.75/1 (half the answer 0.99/0.99/1.09/1.25/1.39×); vs traversal
+  only 1.94× at fraction 1 (whole answer); vs default lower bound 8.3× at fraction 1.
+* Endpoint-fraction axis complete: fraction 1 downloaded, the run renamed from `2026-12-04-partial` to
+  `experiments/fedshop-endpoint-fraction/data/2026-12-04` (figures in `output/2026-12-04`; the partial figures moved
+  to `superseded/output/2026-12-04-partial`). The three scaling folders were regenerated with `--reference-point 1`
+  (commands as in the 2026-12-08 entry, with the new paths). **Fraction 1 is anomalous:** the final configuration
+  times out on 89 of 234 executions (q01, q03, q04, q06, q12, q13, q14, q16), already from its first warm-up query,
+  while pattern-only has none. The main (discovered) Virtuoso sits at its two-core limit: 168 s CPU per execution
+  against 10 s for pattern-only and 23 s for the final configuration in fedshop-full. The workload matches fedshop-full
+  (pattern-only within a second per template; the final configuration sends the same number of SPARQL requests,
+  ~1,260 on q01) and the engine configuration matches fraction 0.75. There are no request errors or aborted requests;
+  the main Virtuoso logged "No Web Server threads available" 82 times (pattern-only 8). The cause is not yet known, so
+  the 100% point (final configuration vs pattern-only 0.72× to the whole answer) does not yet reflect the method.
+* fedshop-full `2026-12-04` now has the `main.py` analysis (`figures/`, `tables/`, `report.md`, with the result-arrival
+  curves on a log and a linear axis) next to its headline, classes and structure folders. The five combinations were
+  extracted as `--names derived-full pattern-only final-configuration traversal-only default` into
+  `data/2026-12-04/extracted`. The FedX baseline (combination 5, finished 8 Dec) is not downloaded yet.
+
 ### Changes of 2026-12-08
 
 * `scaling.py`: `--config "NAME=COMBINATION@POINT"` takes a configuration from one point and uses it at every point,
@@ -257,10 +332,10 @@ log axis dropped the point at 0 (matplotlib ignores a non-positive limit) and la
   endpoint-fraction axis now has `scaling-vs-traversal-only/` and `scaling-vs-default/` next to `scaling/` (against
   pattern-only), with traversal only and default from fraction 0 (combinations 3 and 4, run only there):
 
-      python scaling.py --sweep experiments/fedshop-endpoint-fraction/data/2026-12-04-partial \
-          --variable "Endpoint fraction" --share-axis --reference-point 0.75 \
+      python scaling.py --sweep experiments/fedshop-endpoint-fraction/data/2026-12-04 \
+          --variable "Endpoint fraction" --share-axis --reference-point 1 \
           --config "traversal only=3@0" --config "final configuration=2" --baseline "traversal only" \
-          --hero "final configuration" --out-dir experiments/fedshop-endpoint-fraction/output/2026-12-04-partial/scaling-vs-traversal-only
+          --hero "final configuration" --out-dir experiments/fedshop-endpoint-fraction/output/2026-12-04/scaling-vs-traversal-only
       # default: --config "default=4@0" --baseline default --lower-bound, out-dir .../scaling-vs-default
 
   *Why:* the axis needs the traversal baselines, not only pattern-only. Running them once is valid: the data and

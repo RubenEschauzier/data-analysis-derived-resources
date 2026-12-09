@@ -93,9 +93,10 @@ def class_summary(classified: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def plot_class_rates(classified: pd.DataFrame, config: str, baseline: str, out: Path,
+def plot_class_rates(classified: pd.DataFrame, config: str, baseline: str, rates_out: Path, ratio_out: Path,
                      threshold: float = THRESHOLD) -> None:
-    """Box plots per class: (a) both configurations' result arrival rates, (b) the rate ratio.
+    """Box plots per class, as two separate figures: both configurations' result arrival rates
+    (`rates_out`) and the rate ratio (`ratio_out`).
 
     Every instance is a dot over its box; hollow dots are bounds (the answer was never completed).
     Whiskers span the lowest to highest instance.
@@ -107,10 +108,18 @@ def plot_class_rates(classified: pd.DataFrame, config: str, baseline: str, out: 
     by_class = [rows[rows["class"] == label] for label in present]
     tick_labels = [f"{label.capitalize()}\nn = {len(frame)}" for label, frame in zip(present, by_class)]
 
-    with plt.rc_context(headline_rc()):
-        fig, axes = plt.subplots(1, 2, figsize=(TEXT_IN, 2.3), gridspec_kw={"width_ratios": [1.45, 1]})
+    def finish(fig, ax, out: Path) -> None:
+        ax.set_xlim(-0.6, len(present) - 0.4)
+        ax.set_xticks(range(len(present)), tick_labels)
+        ax.tick_params(axis="x", length=0)
+        ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
+        ax.set_axisbelow(True)
+        ax.spines["left"].set_visible(True)
+        fig.tight_layout(pad=0.25)
+        save_figure(fig, out)
 
-        ax = axes[0]
+    with plt.rc_context(headline_rc()):
+        fig, ax = plt.subplots(figsize=(COLUMN_IN, 2.4))
         groups, censored, positions, colors = [], [], [], []
         for index, frame in enumerate(by_class):
             for offset, column, color in ((-0.2, "baseline", base_color), (0.2, "configuration", conf_color)):
@@ -121,33 +130,29 @@ def plot_class_rates(classified: pd.DataFrame, config: str, baseline: str, out: 
         draw_boxes(ax, groups, censored, positions, colors, width=0.34)
         log_y_axis(ax, np.concatenate(groups), "")
         ax.set_ylabel("Result arrival rate (rows/s)", labelpad=3)
-        ax.set_title("(a) Arrival rate per class", loc="left", fontsize=7.5, pad=3)
-        ax.legend(handles=[Patch(facecolor=base_color, alpha=0.5, label=baseline),
-                           Patch(facecolor=conf_color, alpha=0.5, label=config),
+        ax.legend(handles=[Patch(facecolor=conf_color, alpha=0.5, label=config),
+                           Patch(facecolor=base_color, alpha=0.5, label=baseline),
                            Line2D([], [], linestyle="none", marker="o", markersize=3.5, markerfacecolor="white",
                                   markeredgecolor=HEADLINE_MUTED, label="never complete (upper bound)")],
-                  loc="lower left", bbox_to_anchor=(-0.02, 1.08), ncol=3, frameon=False, handlelength=1.2,
+                  loc="lower left", bbox_to_anchor=(-0.02, 1.02), ncol=2, frameon=False, handlelength=1.2,
                   columnspacing=1.2, borderaxespad=0.0)
+        finish(fig, ax, rates_out)
 
-        ax = axes[1]
+        fig, ax = plt.subplots(figsize=(COLUMN_IN, 1.55))  # 2.2 until 2026-12-09: shorter for the paper's 2x2 figure
         ax.axhspan(1 - threshold, 1 + threshold, color=CLASS_COLORS["no benefit"], alpha=0.18, linewidth=0, zorder=0)
         ax.axhline(1, color=HEADLINE_MUTED, linewidth=0.6, zorder=1)
         ratios = [frame["rate_ratio"].to_numpy() for frame in by_class]
         draw_boxes(ax, ratios, [(frame["kind"] != "exact").to_numpy() for frame in by_class], list(range(len(present))),
-               [CLASS_COLORS[label] for label in present], width=0.5)
+                   [CLASS_COLORS[label] for label in present], width=0.5)
         log_y_axis(ax, np.concatenate([*ratios, [1 - threshold, 1 + threshold]]), "×")
-        ax.set_ylabel(f"Rate, relative to {baseline}", labelpad=3)
-        ax.set_title(f"(b) Ratio per class (band: ±{threshold:.0%})", loc="left", fontsize=7.5, pad=3)
-
-        for ax in axes:
-            ax.set_xlim(-0.6, len(present) - 0.4)
-            ax.set_xticks(range(len(present)), tick_labels)
-            ax.tick_params(axis="x", length=0)
-            ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
-            ax.set_axisbelow(True)
-            ax.spines["left"].set_visible(True)
-        fig.tight_layout(pad=0.25, w_pad=1.5)
-        save_figure(fig, out)
+        ax.set_ylabel(f"Speedup over\n{baseline}", labelpad=3)  # the rate ratio is the speedup to the whole answer
+        ax.legend(handles=[Patch(facecolor=CLASS_COLORS["no benefit"], alpha=0.35,
+                                 label=f"no benefit: within ±{threshold:.0%}"),
+                           Line2D([], [], linestyle="none", marker="o", markersize=3.5, markerfacecolor="white",
+                                  markeredgecolor=HEADLINE_MUTED, label="bound (answer never completed)")],
+                  loc="lower left", bbox_to_anchor=(-0.02, 1.02), ncol=2, frameon=False, handlelength=1.2,
+                  columnspacing=1.2, borderaxespad=0.0)
+        finish(fig, ax, ratio_out)
 
 
 def plot_class_by_template(classified: pd.DataFrame, out: Path) -> None:

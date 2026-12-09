@@ -20,7 +20,7 @@ from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
 
-from .headline import (HEADLINE_MUTED, HEADLINE_RULE, HERO, TEXT_IN, Configuration, draw_boxes, geomean, headline_rc,
+from .headline import (COLUMN_IN, HEADLINE_MUTED, HEADLINE_RULE, HERO, TEXT_IN, Configuration, draw_boxes, geomean, headline_rc,
                        label_quadrants, line_style, log_y_axis, ratio_axes, save_figure)
 
 # Column, title, unit. Peak load is kept in the tables only: components hit their core limit in nearly every run
@@ -99,6 +99,32 @@ def plot_load(loads: dict[str, pd.DataFrame], out: Path, baseline: str, hero: st
                    loc="lower center", bbox_to_anchor=(0.5, 1.0), frameon=False, borderaxespad=0.0)
         fig.tight_layout(pad=0.25, w_pad=1.2)
         save_figure(fig, out)
+
+
+def plot_load_panels(loads: dict[str, pd.DataFrame], out_prefix: Path, baseline: str, hero: str = HERO) -> None:
+    """The panels of `plot_load` as separate figures, `<out_prefix>-<column>.pdf`, each half a column wide.
+
+    For the paper, which puts them side by side in one column as subfigures with their own captions, so the
+    panels carry no title or legend: the measure and unit go in the subcaption, the hollow dots in the caption.
+    """
+    names = list(loads)
+    colors = [line_style(name, baseline, hero)[0] for name in names]
+    for column, _, _ in (m for m in LOAD_MEASURES if m[0] in PLOTTED):
+        with plt.rc_context(headline_rc()):
+            fig, ax = plt.subplots(figsize=(COLUMN_IN / 2, 1.55))
+            groups = [loads[name][column].to_numpy() for name in names]
+            draw_boxes(ax, groups, [loads[name]["timed_out"].to_numpy() for name in names], list(range(len(names))),
+                       colors, width=0.55)
+            log_y_axis(ax, np.concatenate(groups), "")
+            ax.set_xlim(-0.6, len(names) - 0.4)
+            ax.set_xticks(range(len(names)), [textwrap.fill(name, 10) for name in names])
+            ax.tick_params(axis="x", length=0, labelsize=6.3)
+            ax.tick_params(axis="y", labelsize=6.3)
+            ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
+            ax.set_axisbelow(True)
+            ax.spines["left"].set_visible(True)
+            fig.tight_layout(pad=0.2)
+            save_figure(fig, out_prefix.with_name(f"{out_prefix.name}-{column.replace('_', '-')}"))
 
 
 def plot_load_vs_work(ratios: pd.DataFrame, out: Path, baseline: str, hero: str = HERO) -> None:

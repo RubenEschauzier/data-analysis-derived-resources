@@ -199,6 +199,52 @@ def plot_scaling(speedups: pd.DataFrame, out: Path, baseline: str, hero: str, va
         save_figure(fig, out)
 
 
+def plot_scaling_panel(speedups: pd.DataFrame, out: Path, baseline: str, variable: str,
+                       ylim: tuple[float, float] = (0.85, 2.8)) -> None:
+    """The paper's small panel of `plot_scaling`: a quarter of the text width, four in a row on one y range.
+
+    Always the lower bound (`at_least`: answers that never arrive count at the timeout), as in the paper's
+    workload figures; it equals the speedup wherever the baseline completes every instance. No legend: the
+    row shares one, from `plot_scaling_legend`. Shares are written in percent on the axis label, not per tick,
+    so the ticks fit.
+    """
+    shown = speedups[speedups["milestone"].isin(SCALING_MILESTONES)]
+    shown = shown.assign(speedup=shown["at_least"], ci_low=shown["at_least_low"], ci_high=shown["at_least_high"])
+    values = sorted(shown["point"].unique())
+    with plt.rc_context({**headline_rc(), "xtick.labelsize": 6.3, "ytick.labelsize": 6.3, "axes.labelsize": 7}):
+        fig, ax = plt.subplots(figsize=(TEXT_IN / 4, 1.45))
+        for offset, milestone in zip((0.93, 1.0, 1.075), SCALING_MILESTONES):
+            frame = shown[shown["milestone"] == milestone]
+            color, dash = MILESTONE_STYLE[milestone]
+            x = frame["point"] + (offset - 1) * 0.4 if SHARE_AXIS else frame["point"] * offset
+            ax.vlines(x, frame["ci_low"], frame["ci_high"], color=color, linewidth=0.8, alpha=0.8, zorder=2)
+            ax.plot(x, frame["speedup"], color=color, linestyle=dash, linewidth=1.3, marker="o", markersize=2.5,
+                    zorder=3)
+        ax.axhline(1, color=HEADLINE_MUTED, linewidth=0.6, linestyle=(0, (2, 2)), zorder=1)
+        _ratio_y_axis(ax, *ylim)
+        _point_axis(ax, values, f"{variable} (%)" if SHARE_AXIS else variable)
+        if SHARE_AXIS:
+            ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v * 100:.0f}"))
+        ax.set_ylabel(f"Speedup over\n{baseline}", labelpad=2)
+        ax.grid(True, axis="y", color=HEADLINE_RULE, linewidth=0.6)
+        ax.set_axisbelow(True)
+        ax.spines["left"].set_visible(True)
+        ax.tick_params(axis="y", length=2.5)
+        fig.tight_layout(pad=0.25)
+        save_figure(fig, out)
+
+
+def plot_scaling_legend(out: Path) -> None:
+    """The milestones' line styles as one row, a text width wide, to set above a row of `plot_scaling_panel`."""
+    with plt.rc_context(headline_rc()):
+        fig = plt.figure(figsize=(TEXT_IN, 0.18))
+        fig.legend(handles=[Line2D([], [], color=MILESTONE_STYLE[m][0], linestyle=MILESTONE_STYLE[m][1],
+                                   linewidth=1.5, label=MILESTONE_LABELS.get(m, m)) for m in SCALING_MILESTONES],
+                   loc="center", ncol=len(SCALING_MILESTONES), frameon=False, handlelength=3.6,
+                   columnspacing=2.5, borderaxespad=0)
+        save_figure(fig, out)
+
+
 def plot_scaling_classes(classified: pd.DataFrame, out: Path, baseline: str, hero: str, variable: str,
                          threshold: float = THRESHOLD) -> None:
     """Per point, the share of instances in each class: one 100% bar per point, slower to faster."""
